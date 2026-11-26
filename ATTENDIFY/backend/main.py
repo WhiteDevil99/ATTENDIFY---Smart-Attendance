@@ -631,18 +631,25 @@ def init_db():
                VALUES (1, 'BR-01', 'Bawana Head Office & Plant', 'A-30, Sector 1, Bawana Industrial Area, New Delhi', 'ATTENDIFY-AT01-GATE-01', 0, 28.7985, 77.0432, 200)"""
         )
 
-    cursor.execute("SELECT COUNT(*) FROM users")
-    if cursor.fetchone()[0] == 0:
-        default_users = [
-            (0, "Platform Super Admin", "superadmin@attendify.com", hash_password("super123"), "SuperAdmin", "SaaS Command Center"),
-            (1, "Vikramaditya Admin", "admin@attendify.com", hash_password("admin123"), "Admin", "Management"),
-            (1, "Priya Verma", "hr@attendify.com", hash_password("hr123"), "HR", "Human Resources"),
-            (1, "Aarav Sharma", "employee@attendify.com", hash_password("emp123"), "Employee", "Production"),
-        ]
-        cursor.executemany(
-            "INSERT INTO users (company_id, full_name, email, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?)",
-            default_users
-        )
+    # Guarantee Super Admin & Demo Accounts exist with valid pbkdf2 hashes
+    default_users = [
+        (0, "Platform Super Admin", "superadmin@attendify.com", hash_password("super123"), "SuperAdmin", "SaaS Command Center"),
+        (1, "Vikramaditya Admin", "admin@attendify.com", hash_password("admin123"), "Admin", "Management"),
+        (1, "Priya Verma", "hr@attendify.com", hash_password("hr123"), "HR", "Human Resources"),
+        (1, "Aarav Sharma", "employee@attendify.com", hash_password("emp123"), "Employee", "Production"),
+    ]
+    for cid_val, fname, mail, phash, rname, dept in default_users:
+        existing_u = cursor.execute("SELECT id, password_hash FROM users WHERE LOWER(email) = ?", (mail,)).fetchone()
+        if not existing_u:
+            cursor.execute(
+                "INSERT INTO users (company_id, full_name, email, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?)",
+                (cid_val, fname, mail, phash, rname, dept)
+            )
+        elif mail == "superadmin@attendify.com" or not (existing_u[1] or "").startswith("pbkdf2$"):
+            cursor.execute(
+                "UPDATE users SET email = ?, password_hash = ?, role = ?, company_id = ? WHERE id = ?",
+                (mail, phash, rname, cid_val, existing_u[0])
+            )
 
     cursor.execute("SELECT COUNT(*) FROM departments")
     if cursor.fetchone()[0] == 0:
@@ -688,13 +695,13 @@ def health_check():
 def login(payload: LoginRequest):
     conn = get_db_connection()
     clean_email = payload.email.strip().lower()
-    user = conn.execute("SELECT * FROM users WHERE email = ?", (clean_email,)).fetchone()
+    user = conn.execute("SELECT * FROM users WHERE LOWER(email) = ?", (clean_email,)).fetchone()
     if not user or not verify_password(payload.password, user["password_hash"]):
         conn.close()
         raise HTTPException(status_code=401, detail="Invalid email or password")
 
     comp_id = int(user["company_id"] or 0)
-    emp = conn.execute("SELECT * FROM employees WHERE email = ? AND company_id = ?", (clean_email, comp_id)).fetchone()
+    emp = conn.execute("SELECT * FROM employees WHERE LOWER(email) = ? AND company_id = ?", (clean_email, comp_id)).fetchone()
     company = conn.execute("SELECT * FROM companies WHERE id = ?", (comp_id,)).fetchone() if comp_id > 0 else None
 
     if company and user["role"] != "SuperAdmin":
