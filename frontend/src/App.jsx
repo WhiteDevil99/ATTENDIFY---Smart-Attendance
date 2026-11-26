@@ -62,7 +62,7 @@ function App() {
     const newPassword = window.prompt('Enter your NEW Password (min 4 characters):');
     if (!newPassword) return;
 
-    const res = await fetch('http://127.0.0.1:8000/api/auth/change-password', {
+    const res = await fetch('https://attendify-smart-attendance.onrender.com/api/auth/change-password', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -76,7 +76,7 @@ function App() {
 
   const loadCompaniesForSuperAdmin = () => {
     if (!token || !user || user.role !== 'SuperAdmin') return;
-    fetch('http://127.0.0.1:8000/api/superadmin/companies', {
+    fetch('https://attendify-smart-attendance.onrender.com/api/superadmin/companies', {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then((res) => res.json())
@@ -94,7 +94,7 @@ function App() {
 
   const fetchDashboardSummary = () => {
     if (!token) return;
-    fetch(`http://127.0.0.1:8000/api/dashboard/summary?company_id=${effectiveCompanyId}`, {
+    fetch(`https://attendify-smart-attendance.onrender.com/api/dashboard/summary?company_id=${effectiveCompanyId}`, {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then((res) => {
@@ -133,7 +133,7 @@ function App() {
 
   const handlePostNotice = async (e) => {
     e.preventDefault();
-    const res = await fetch(`http://127.0.0.1:8000/api/notices?company_id=${effectiveCompanyId}`, {
+    const res = await fetch(`https://attendify-smart-attendance.onrender.com/api/notices?company_id=${effectiveCompanyId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ title: noticeTitle, message: noticeMsg })
@@ -146,7 +146,7 @@ function App() {
   };
 
   const handleDeleteNotice = async (id) => {
-    await fetch(`http://127.0.0.1:8000/api/notices/${id}`, {
+    await fetch(`https://attendify-smart-attendance.onrender.com/api/notices/${id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` }
     });

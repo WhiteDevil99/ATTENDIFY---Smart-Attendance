@@ -1,6 +1,8 @@
 import { useState } from 'react';
 import { ShieldCheck, Lock, Mail, AlertCircle, KeyRound, ArrowLeft, CheckCircle2 } from 'lucide-react';
 
+const API_BASE = (import.meta.env.VITE_API_URL || 'https://attendify-smart-attendance.onrender.com').replace(/\/$/, '');
+
 export default function Login({ onLoginSuccess }) {
   const [mode, setMode] = useState('login'); // 'login' or 'forgot'
   const [email, setEmail] = useState('superadmin@attendify.com');
@@ -23,7 +25,7 @@ export default function Login({ onLoginSuccess }) {
     setLoading(true);
 
     try {
-      const response = await fetch('http://127.0.0.1:8000/api/login', {
+      const response = await fetch(`${API_BASE}/api/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ email, password })
@@ -51,7 +53,7 @@ export default function Login({ onLoginSuccess }) {
     setLoading(true);
 
     try {
-      const res = await fetch('http://127.0.0.1:8000/api/auth/forgot-password', {
+      const res = await fetch(`${API_BASE}/api/auth/forgot-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
