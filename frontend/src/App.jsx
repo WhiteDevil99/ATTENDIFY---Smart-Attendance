@@ -27,6 +27,22 @@ import AlertsCenter from './components/AlertsCenter';
 import SuperAdminHub from './components/SuperAdminHub';
 import './App.css';
 
+const API_BASE = (import.meta.env.VITE_API_URL || 'https://attendify-smart-attendance.onrender.com').replace(/\/$/, '');
+
+// Safety net: automatically redirect any leftover localhost/127.0.0.1 API calls in child components to live Render backend
+if (typeof window !== 'undefined' && !window.__attendifyFetchPatched) {
+  window.__attendifyFetchPatched = true;
+  const originalFetch = window.fetch.bind(window);
+  window.fetch = (input, init) => {
+    if (typeof input === 'string') {
+      input = input
+        .replace(/^http:\/\/127\.0\.0\.1:8000/, API_BASE)
+        .replace(/^http:\/\/localhost:8000/, API_BASE);
+    }
+    return originalFetch(input, init);
+  };
+}
+
 function App() {
   const [user, setUser] = useState(() => {
     const saved = localStorage.getItem('attendify_user');
@@ -62,7 +78,7 @@ function App() {
     const newPassword = window.prompt('Enter your NEW Password (min 4 characters):');
     if (!newPassword) return;
 
-    const res = await fetch('https://attendify-smart-attendance.onrender.com/api/auth/change-password', {
+    const res = await fetch(`${API_BASE}/api/auth/change-password`, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -76,7 +92,7 @@ function App() {
 
   const loadCompaniesForSuperAdmin = () => {
     if (!token || !user || user.role !== 'SuperAdmin') return;
-    fetch('https://attendify-smart-attendance.onrender.com/api/superadmin/companies', {
+    fetch(`${API_BASE}/api/superadmin/companies`, {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then((res) => res.json())
@@ -87,14 +103,15 @@ function App() {
             setSelectedCompanyId(data[0].id);
           }
         }
-      });
+      })
+      .catch((err) => console.error(err));
   };
 
   const effectiveCompanyId = user?.role === 'SuperAdmin' ? (selectedCompanyId || 1) : (user?.company_id || 1);
 
   const fetchDashboardSummary = () => {
     if (!token) return;
-    fetch(`https://attendify-smart-attendance.onrender.com/api/dashboard/summary?company_id=${effectiveCompanyId}`, {
+    fetch(`${API_BASE}/api/dashboard/summary?company_id=${effectiveCompanyId}`, {
       headers: { Authorization: `Bearer ${token}` }
     })
       .then((res) => {
@@ -133,7 +150,7 @@ function App() {
 
   const handlePostNotice = async (e) => {
     e.preventDefault();
-    const res = await fetch(`https://attendify-smart-attendance.onrender.com/api/notices?company_id=${effectiveCompanyId}`, {
+    const res = await fetch(`${API_BASE}/api/notices?company_id=${effectiveCompanyId}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
       body: JSON.stringify({ title: noticeTitle, message: noticeMsg })
@@ -146,7 +163,7 @@ function App() {
   };
 
   const handleDeleteNotice = async (id) => {
-    await fetch(`https://attendify-smart-attendance.onrender.com/api/notices/${id}`, {
+    await fetch(`${API_BASE}/api/notices/${id}`, {
       method: 'DELETE',
       headers: { Authorization: `Bearer ${token}` }
     });
@@ -216,7 +233,6 @@ function App() {
     }
   };
 
-  // Inject activeCompanyId automatically into child component fetch calls via a wrapper prop
   const companyQuerySuffix = `company_id=${effectiveCompanyId}`;
 
   return (

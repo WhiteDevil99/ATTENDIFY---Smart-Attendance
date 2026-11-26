@@ -21,12 +21,12 @@ app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="13.0.0-Producti
 
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",
-    "http://localhost:5173,http://127.0.0.1:5173"
+    "https://attendify-smart-attendance-nu.vercel.app,http://localhost:5173,http://127.0.0.1:5173"
 ).split(",")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[o.strip() for o in ALLOWED_ORIGINS if o.strip()],
+    allow_origins=[o.strip().rstrip("/") for o in ALLOWED_ORIGINS if o.strip()],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -117,13 +117,7 @@ def parse_shifts(shifts_json: Optional[str]) -> List[str]:
             pass
     return DEFAULT_SHIFTS.copy()
 
-# --- Dynamic Shift-Wise Late Detection Helper ---
-
 def evaluate_shift_status(shift_str: Optional[str], now_dt: datetime, grace_mins: int = GRACE_MINUTES) -> str:
-    """
-    Extracts start HH:MM from shift labels like 'Morning (09:00 - 18:00)' or 'Shift B (14:30 - 23:00)'.
-    Adds grace_mins (default 15 mins) to determine 'Present' vs 'Late'.
-    """
     start_hour, start_min = 9, 0
     if shift_str:
         match = re.search(r"(\d{1,2}):(\d{2})", shift_str)
@@ -137,15 +131,11 @@ def evaluate_shift_status(shift_str: Optional[str], now_dt: datetime, grace_mins
     late_cutoff = shift_start + timedelta(minutes=grace_mins)
     return "Late" if now_dt > late_cutoff else "Present"
 
-# --- Subscription Expiry Check Helper ---
-
 def is_plan_expired(plan_expiry: Optional[str]) -> bool:
     if not plan_expiry:
         return False
     today_str = datetime.now().strftime("%Y-%m-%d")
     return today_str > plan_expiry.strip()
-
-# --- Cryptographic Password Hashing (Salted PBKDF2-HMAC-SHA256) ---
 
 def hash_password(password: str) -> str:
     salt = secrets.token_hex(16)
@@ -617,7 +607,6 @@ def init_db():
         )
     """)
 
-    # Safe non-destructive migration for existing SQLite databases
     existing_comp_cols = [col[1] for col in cursor.execute("PRAGMA table_info(companies)").fetchall()]
     if existing_comp_cols:
         if "shifts_json" not in existing_comp_cols:
@@ -686,6 +675,10 @@ def init_db():
 init_db()
 
 # --- Authentication & 4-Factor Password Recovery ---
+
+@app.get("/")
+def root_status():
+    return {"service": "ATTENDIFY API", "status": "Live"}
 
 @app.get("/api/health")
 def health_check():
@@ -1079,7 +1072,6 @@ async def restore_database_backup(file: UploadFile = File(...), current_user: di
     with open(temp_path, "wb") as buffer:
         shutil.copyfileobj(file.file, buffer)
 
-    # Validate SQLite header & companies table before overwriting
     try:
         test_conn = sqlite3.connect(temp_path)
         test_conn.execute("SELECT COUNT(*) FROM companies").fetchone()
@@ -1329,7 +1321,7 @@ def update_payroll_settings(payload: PayrollSettingsUpdate, company_id: Optional
     conn.close()
     return {"message": f"Statutory Compliance Mode turned {'ON' if payload.statutory_enabled else 'OFF'}"}
 
-# --- Departments & Employees (With Subscription Quota & Expiry Lock) ---
+# --- Departments & Employees ---
 
 @app.get("/api/departments")
 def list_departments(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1578,7 +1570,7 @@ def delete_company_off(off_id: int, company_id: Optional[int] = Query(None), cur
     conn.close()
     return {"message": "Company Off removed"}
 
-# --- Attendance Engine (With Dynamic Shift-Wise Late Detection) ---
+# --- Attendance Engine ---
 
 @app.get("/api/attendance/qr-token")
 def get_qr_token(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
