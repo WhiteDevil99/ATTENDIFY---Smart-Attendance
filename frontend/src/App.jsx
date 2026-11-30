@@ -1,6 +1,6 @@
 // ============================================================================
 // ATTENDIFY ENTERPRISE HRMS — MAIN 3D HUD COMMAND SHELL (App.jsx)
-// Includes: Cinematic Post-Login Hologram Welcome Theme, 1-Phone Device ID,
+// Includes: Cinematic Post-Login Hologram Welcome Theme, Multi-Device Login,
 //           3D Top Module Ribbon, 3D Tilt Cards & First-Page Live Charts
 // ============================================================================
 
@@ -56,13 +56,6 @@ if (typeof window !== 'undefined' && !window.__attendifyFetchPatched) {
       input = input
         .replace(/^http:\/\/127\.0\.0\.1:8000/, API_BASE)
         .replace(/^http:\/\/localhost:8000/, API_BASE);
-    }
-    return originalFetch(input, init);
-  };
-}
-          // Ignore non-JSON body
-        }
-      }
     }
     return originalFetch(input, init);
   };
@@ -369,8 +362,8 @@ function App() {
       sub: 'Daily attendance graphs, department performance, overtime breakdown & CSV export'
     },
     employees: {
-      title: 'Employee, Bulk CSV Import, Device Lock & Permission Matrix',
-      sub: 'Bulk onboard staff via CSV, reset 1-phone device lock & manage custom access permissions'
+      title: 'Employee, Credential & Custom Permission Matrix',
+      sub: 'Admin decides exact system access permissions & initial passwords for every employee'
     },
     attendance: {
       title: 'Live Camera QR (50m Geo-Fence), Selfie Audit & Regularization',
