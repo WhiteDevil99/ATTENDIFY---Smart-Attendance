@@ -18,8 +18,8 @@ import shutil
 from datetime import datetime, timedelta, timezone
 
 try:
-    import psycopg2
-    from psycopg2.extras import RealDictCursor
+    import psycopg2 # type: ignore
+    from psycopg2.extras import RealDictCursor # type: ignore
 except ImportError:
     psycopg2 = None
     RealDictCursor = None
