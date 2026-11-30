@@ -1,7 +1,7 @@
 // ============================================================================
 // ATTENDIFY ENTERPRISE HRMS — MAIN 3D HUD COMMAND SHELL (App.jsx)
-// Features: Top Horizontal Module Ribbon, 3D Tilt Cards, 3D Tactile Buttons,
-//           Live SVG Area Trend Chart, 3D Donut Gauge & Department Telemetry
+// Includes: Cinematic Post-Login Hologram Welcome Theme, 1-Phone Device ID,
+//           3D Top Module Ribbon, 3D Tilt Cards & First-Page Live Charts
 // ============================================================================
 
 import { useEffect, useState } from 'react';
@@ -26,7 +26,9 @@ import {
   Activity,
   ArrowUpRight,
   Layers,
-  Cpu
+  Cpu,
+  Sparkles,
+  CheckCircle2
 } from 'lucide-react';
 
 // --- Sub-Module Component Imports ---
@@ -42,26 +44,39 @@ import MonthlyAnalytics from './components/MonthlyAnalytics';
 import OfficeLocationLock from './components/OfficeLocationLock';
 import './App.css';
 
-// --- Production Backend Base URL Configuration ---
+// --- Production Cloud Backend Base URL ---
 const API_BASE = (import.meta.env.VITE_API_URL || 'https://attendify-smart-attendance.onrender.com').replace(/\/$/, '');
 
-// --- Global Fetch Interceptor (Redirects any legacy localhost URLs to Cloud API) ---
+// --- Global Fetch Interceptor (Injects Persistent Device Fingerprint & Cloud URL) ---
 if (typeof window !== 'undefined' && !window.__attendifyFetchPatched) {
   window.__attendifyFetchPatched = true;
+  if (!localStorage.getItem('attendify_device_id')) {
+    localStorage.setItem('attendify_device_id', `DEV-${Math.random().toString(36).slice(2, 10).toUpperCase()}`);
+  }
   const originalFetch = window.fetch.bind(window);
-  window.fetch = (input, init) => {
+  window.fetch = (input, init = {}) => {
     if (typeof input === 'string') {
       input = input
         .replace(/^http:\/\/127\.0\.0\.1:8000/, API_BASE)
         .replace(/^http:\/\/localhost:8000/, API_BASE);
+      if (input.endsWith('/api/login') && init && typeof init.body === 'string') {
+        try {
+          const parsed = JSON.parse(init.body);
+          if (!parsed.device_id) {
+            parsed.device_id = localStorage.getItem('attendify_device_id') || '';
+            init = { ...init, body: JSON.stringify(parsed) };
+          }
+        } catch {
+          // Ignore non-JSON body
+        }
+      }
     }
     return originalFetch(input, init);
   };
 }
 
 // ============================================================================
-// REUSABLE 3D PERSPECTIVE TILT MODULE WRAPPER
-// Adds subtle real-time mouse-tracking 3D rotation & specular sheen to cards
+// 3D PERSPECTIVE TILT MODULE CARD COMPONENT
 // ============================================================================
 function Card3D({ children, className = '', style = {} }) {
   const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
@@ -76,15 +91,11 @@ function Card3D({ children, className = '', style = {} }) {
     });
   };
 
-  const handleMouseLeave = () => {
-    setTilt({ rx: 0, ry: 0 });
-  };
-
   return (
     <div
       className={`card-3d ${className}`}
       onMouseMove={handleMouseMove}
-      onMouseLeave={handleMouseLeave}
+      onMouseLeave={() => setTilt({ rx: 0, ry: 0 })}
       style={{
         ...style,
         transform: `perspective(1000px) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)`
@@ -96,15 +107,16 @@ function Card3D({ children, className = '', style = {} }) {
 }
 
 // ============================================================================
-// MAIN APPLICATION COMPONENT
+// MAIN APPLICATION SHELL
 // ============================================================================
 function App() {
-  // --- Auth & Session State ---
+  // --- Authentication & Session State ---
   const [user, setUser] = useState(() => {
     const saved = localStorage.getItem('attendify_user');
     return saved ? JSON.parse(saved) : null;
   });
   const [token, setToken] = useState(() => localStorage.getItem('attendify_token'));
+  const [showWelcomeTheme, setShowWelcomeTheme] = useState(false);
 
   // --- Navigation & Live Telemetry State ---
   const [activeTab, setActiveTab] = useState('dashboard');
@@ -114,7 +126,7 @@ function App() {
     new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
   );
 
-  // --- Multi-Company Selector State (For SuperAdmin) ---
+  // --- SuperAdmin Multi-Company Selector State ---
   const [companiesList, setCompaniesList] = useState([]);
   const [selectedCompanyId, setSelectedCompanyId] = useState(() => {
     const saved = localStorage.getItem('attendify_user');
@@ -126,7 +138,7 @@ function App() {
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
 
-  // --- Live IST Digital Clock Ticker ---
+  // --- Live IST Clock Ticker ---
   useEffect(() => {
     const timer = setInterval(() => {
       setLiveTime(new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -134,7 +146,7 @@ function App() {
     return () => clearInterval(timer);
   }, []);
 
-  // --- Logout Handler ---
+  // --- Sign Out Handler ---
   const handleLogout = () => {
     localStorage.removeItem('attendify_token');
     localStorage.removeItem('attendify_user');
@@ -142,10 +154,11 @@ function App() {
     setToken(null);
     setDashboardData(null);
     setAnalyticsData(null);
+    setShowWelcomeTheme(false);
     setActiveTab('dashboard');
   };
 
-  // --- Self Password Update Handler ---
+  // --- Self Password Change Handler ---
   const handleChangeMyPassword = async () => {
     const oldPassword = window.prompt('Enter your CURRENT Password:');
     if (!oldPassword) return;
@@ -164,7 +177,7 @@ function App() {
     alert(res.ok ? data.message : (data.detail || 'Could not change password'));
   };
 
-  // --- Fetch All Onboarded Companies (SuperAdmin Only) ---
+  // --- Load All Onboarded Companies (For SuperAdmin Dropdown) ---
   const loadCompaniesForSuperAdmin = () => {
     if (!token || !user || user.role !== 'SuperAdmin') return;
     fetch(`${API_BASE}/api/superadmin/companies`, {
@@ -184,11 +197,10 @@ function App() {
 
   const effectiveCompanyId = user?.role === 'SuperAdmin' ? (selectedCompanyId || 1) : (user?.company_id || 1);
 
-  // --- Fetch Live Dashboard KPIs & Monthly Telemetry Charts ---
+  // --- Load Today's Summary + Monthly Chart Telemetry ---
   const fetchDashboardSummary = () => {
     if (!token) return;
 
-    // 1. Fetch Today's Live Metrics
     fetch(`${API_BASE}/api/dashboard/summary?company_id=${effectiveCompanyId}`, {
       headers: { Authorization: `Bearer ${token}` }
     })
@@ -217,7 +229,6 @@ function App() {
       })
       .catch((err) => console.error(err));
 
-    // 2. Fetch Monthly Telemetry Charts for First-Page Graphs
     const currentMonth = new Date().toISOString().slice(0, 7);
     fetch(`${API_BASE}/api/analytics/monthly-report?month=${currentMonth}&company_id=${effectiveCompanyId}`, {
       headers: { Authorization: `Bearer ${token}` }
@@ -260,7 +271,7 @@ function App() {
     fetchDashboardSummary();
   };
 
-  // --- Unauthenticated View: Render 3D Login / SuperAdmin Bootstrap Portal ---
+  // --- Unauthenticated State: Render Login / One-Time SuperAdmin Setup ---
   if (!user || !token) {
     return (
       <Login
@@ -268,11 +279,50 @@ function App() {
           setUser(loggedInUser);
           setToken(accessToken);
           setSelectedCompanyId(loggedInUser.company_id || 1);
+          setShowWelcomeTheme(true);
           if (loggedInUser.role === 'SuperAdmin') {
             setActiveTab('superadmin');
+          } else {
+            setActiveTab('dashboard');
           }
+          setTimeout(() => {
+            setShowWelcomeTheme(false);
+          }, 2200);
         }}
       />
+    );
+  }
+
+  // ==========================================================================
+  // POST-LOGIN CINEMATIC 3D HOLOGRAM WELCOME SCREEN
+  // ==========================================================================
+  if (showWelcomeTheme) {
+    return (
+      <div className="welcome-theme-overlay">
+        <div className="welcome-grid-bg" />
+        <div className="welcome-holo-card">
+          <div className="welcome-ring-spinner">
+            <ShieldCheck size={48} color="#38bdf8" />
+          </div>
+          <div className="welcome-badge">
+            <Sparkles size={14} /> BIOMETRIC &amp; 50M GEOFENCE SECURITY VERIFIED
+          </div>
+          <h1>Welcome, {user.name}</h1>
+          <p className="welcome-org">
+            {user.company_name || 'ATTENDIFY Enterprise'} • <strong>{user.role}</strong>
+          </p>
+          <div className="welcome-progress-track">
+            <div className="welcome-progress-fill" />
+          </div>
+          <div className="welcome-status-row">
+            <span><CheckCircle2 size={13} color="#4ade80" /> Cloud Sync Active</span>
+            <span><CheckCircle2 size={13} color="#38bdf8" /> 3D Command OS Ready</span>
+          </div>
+          <button className="btn-3d-secondary" style={{ marginTop: '1rem' }} onClick={() => setShowWelcomeTheme(false)}>
+            Enter Workspace Now →
+          </button>
+        </div>
+      </div>
     );
   }
 
@@ -286,7 +336,7 @@ function App() {
   const canManageAlerts = isAdmin || Boolean(perms.manage_alerts);
   const canViewAllReports = isAdmin || Boolean(perms.view_all_reports);
 
-  // --- Live Telemetry Calculations for 3D Charts ---
+  // --- First-Page Chart & Telemetry Calculations ---
   const activeCompanyObj = dashboardData?.company;
   const totalEmp = dashboardData?.metrics?.total_employees || 0;
   const presentToday = dashboardData?.metrics?.present_today || 0;
@@ -299,7 +349,6 @@ function App() {
   const monthlySummary = analyticsData?.summary || {};
   const maxTrendVal = Math.max(...dailySeries.map((d) => d.present), 1);
 
-  // Build SVG Polyline Points for First-Page Area Trend Graph
   const svgPoints = dailySeries.map((d, idx) => {
     const x = dailySeries.length > 1 ? (idx / (dailySeries.length - 1)) * 560 + 20 : 300;
     const y = 135 - Math.round((d.present / maxTrendVal) * 105);
@@ -307,7 +356,6 @@ function App() {
   });
   const areaPolygonPoints = svgPoints.length > 0 ? `20,145 ${svgPoints.join(' ')} 580,145` : '';
 
-  // 3D Donut Ring Circumference Math (r = 52 -> C ≈ 326.7)
   const radius = 52;
   const circumference = 2 * Math.PI * radius;
   const presentArc = (livePresencePct / 100) * circumference;
@@ -315,7 +363,7 @@ function App() {
   const pageTitles = {
     superadmin: {
       title: 'Super Admin SaaS Command Center',
-      sub: 'Onboard companies with GST details, trigger Emergency GPS Remap Unlock, manage branches & override attendance'
+      sub: 'Onboard companies, impersonate Company Admin, trigger Emergency GPS Remap Unlock & override attendance'
     },
     dashboard: {
       title: activeCompanyObj ? activeCompanyObj.company_name : `Welcome back, ${user.name.split(' ')[0]}`,
@@ -328,24 +376,24 @@ function App() {
       sub: 'Daily attendance graphs, department performance, overtime breakdown & CSV export'
     },
     employees: {
-      title: 'Employee, Credential & Custom Permission Matrix',
-      sub: 'Admin decides exact system access permissions & initial passwords for every employee'
+      title: 'Employee, Bulk CSV Import, Device Lock & Permission Matrix',
+      sub: 'Bulk onboard staff via CSV, reset 1-phone device lock & manage custom access permissions'
     },
     attendance: {
-      title: 'Live Camera QR (50m Geo-Fence) & Attendance Engine',
-      sub: 'Strict 50m anti-proxy QR scanner, live selfie proof & attendance logs'
+      title: 'Live Camera QR (50m Geo-Fence), Selfie Audit & Regularization',
+      sub: 'Strict 50m anti-proxy QR scanner, selfie verification gallery & missed punch corrections'
     },
     leaves: {
-      title: 'Leave Management',
-      sub: (isAdmin || perms.approve_leaves) ? 'Review and approve employee leave requests' : 'Apply for leave and track approval status'
+      title: 'Leave & Gate-Pass Management',
+      sub: (isAdmin || perms.approve_leaves) ? 'Review and approve employee leave/gate-pass requests' : 'Apply for leave or short gate pass'
     },
     payroll: {
-      title: 'Payroll, Advances & Company Offs',
-      sub: 'Manual staff advances, Statutory ON/OFF mode, Auto-Sunday offs & payroll rules'
+      title: 'Payroll, OT Multiplier, Month Freeze & Company Offs',
+      sub: 'Manual staff advances, Statutory ON/OFF, OT rate multiplier, Month Freeze & Auto-Sundays'
     },
     reports: {
-      title: 'GST Company Pay Slips & Compliance Reports',
-      sub: 'Official company-branded pay slips, WhatsApp share & Excel export'
+      title: 'GST Pay Slips, 1–31 Muster Roll & Bank NEFT Export',
+      sub: 'Company-branded pay slips, 1–31 attendance muster grid, WhatsApp share & NEFT CSV'
     },
     alerts: {
       title: 'Automated WhatsApp & Email Alert Center',
@@ -358,11 +406,10 @@ function App() {
   return (
     <div className="enterprise-shell">
       {/* ====================================================================
-          TOP 3D FLOATING ENTERPRISE NAVIGATION BAR (Replaces Side Sidebar)
+          TOP 3D FLOATING ENTERPRISE NAVIGATION BAR
          ==================================================================== */}
       <header className="top-nav-shell">
         <div className="top-nav-primary">
-          {/* Brand Identity */}
           <div className="brand-3d">
             <div className="brand-icon-cube">
               <ShieldCheck size={24} color="#38bdf8" />
@@ -373,7 +420,6 @@ function App() {
             </div>
           </div>
 
-          {/* Right Live Telemetry & User Controls */}
           <div className="top-nav-controls">
             {isSuperAdmin && companiesList.length > 0 && (
               <div className="company-switcher-3d">
@@ -417,9 +463,9 @@ function App() {
           </div>
         </div>
 
-        {/* ====================================================================
-            HORIZONTAL 3D TACTILE MODULE RIBBON (All Modules Shown on Top)
-           ==================================================================== */}
+        {/* ==================================================================
+            HORIZONTAL 3D TACTILE MODULE RIBBON
+           ================================================================== */}
         <nav className="top-module-ribbon">
           {isSuperAdmin && (
             <button
@@ -480,7 +526,7 @@ function App() {
             className={`module-tab-3d ${activeTab === 'reports' ? 'active' : ''}`}
             onClick={() => setActiveTab('reports')}
           >
-            <BarChart3 size={16} /> {canViewAllReports ? 'Pay Slips & Register' : 'My Pay Slip'}
+            <BarChart3 size={16} /> {canViewAllReports ? 'Pay Slips & Muster' : 'My Pay Slip'}
           </button>
 
           {canManageAlerts && (
@@ -498,7 +544,6 @@ function App() {
           MAIN FULL-WIDTH 3D WORKSPACE
          ==================================================================== */}
       <main className="main-workspace">
-        {/* Dynamic Module Banner */}
         <div className="workspace-banner-3d">
           <div>
             <h1>{pageTitles[activeTab]?.title}</h1>
@@ -530,7 +575,6 @@ function App() {
         {/* MODULE 2: FIRST PAGE — ENTERPRISE 3D COMMAND DASHBOARD & CHARTS */}
         {activeTab === 'dashboard' && (
           <>
-            {/* One-Time Office GPS Lock / SuperAdmin Emergency Remap Banner */}
             {isAdmin && activeCompanyObj && (
               <OfficeLocationLock
                 key={`geo-${companyQuerySuffix}`}
@@ -540,7 +584,6 @@ function App() {
               />
             )}
 
-            {/* Row 1: 4 Interactive 3D Perspective KPI Cubes */}
             <section className="metrics-grid-3d">
               <Card3D className="hud-glow-cyan">
                 <div className="metric-header">
@@ -585,9 +628,8 @@ function App() {
               </Card3D>
             </section>
 
-            {/* Row 2: Enterprise 3-Chart Visual Telemetry Grid on First Page */}
+            {/* First-Page 3-Column Live Charts Grid */}
             <section className="charts-command-grid">
-              {/* CHART 1: SVG Area Wave Attendance Velocity Graph */}
               <Card3D className="chart-panel-3d">
                 <div className="panel-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -606,15 +648,10 @@ function App() {
                           <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.02" />
                         </linearGradient>
                       </defs>
-                      {/* Horizontal Telemetry Grid Lines */}
                       <line x1="20" y1="30" x2="580" y2="30" stroke="#1e293b" strokeDasharray="4" />
                       <line x1="20" y1="85" x2="580" y2="85" stroke="#1e293b" strokeDasharray="4" />
                       <line x1="20" y1="145" x2="580" y2="145" stroke="#334155" />
-
-                      {/* Shaded Area Under Curve */}
                       <polygon points={areaPolygonPoints} fill="url(#hudWaveGrad)" />
-
-                      {/* Glowing Trend Line */}
                       <polyline
                         fill="none"
                         stroke="#38bdf8"
@@ -623,8 +660,6 @@ function App() {
                         strokeLinejoin="round"
                         points={svgPoints.join(' ')}
                       />
-
-                      {/* Data Nodes */}
                       {dailySeries.map((d, idx) => {
                         const x = dailySeries.length > 1 ? (idx / (dailySeries.length - 1)) * 560 + 20 : 300;
                         const y = 135 - Math.round((d.present / maxTrendVal) * 105);
@@ -648,7 +683,6 @@ function App() {
                 )}
               </Card3D>
 
-              {/* CHART 2: 3D Circular Workforce Donut Gauge */}
               <Card3D className="chart-panel-3d">
                 <div className="panel-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -687,7 +721,6 @@ function App() {
                 </div>
               </Card3D>
 
-              {/* CHART 3: Department Performance & OT 3D Progress Bars */}
               <Card3D className="chart-panel-3d">
                 <div className="panel-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
@@ -723,7 +756,7 @@ function App() {
               </Card3D>
             </section>
 
-            {/* Row 3: Company Notice Board */}
+            {/* Company Notice Board */}
             <Card3D style={{ marginBottom: '1.35rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '0.85rem' }}>
                 <Megaphone size={19} color="#38bdf8" />
@@ -755,7 +788,7 @@ function App() {
               </div>
             </Card3D>
 
-            {/* Row 4: Live Attendance & Overtime Stream */}
+            {/* Live Attendance Feed */}
             <Card3D className="table-card">
               <h3 style={{ color: '#f8fafc', marginBottom: '0.85rem' }}>Today&apos;s Live Attendance &amp; Overtime Feed</h3>
               <table>

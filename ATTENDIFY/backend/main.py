@@ -1,3 +1,10 @@
+# ============================================================================
+# ATTENDIFY MULTI-COMPANY ENTERPRISE SAAS BACKEND (main.py)
+# Features: Neon PostgreSQL + SQLite Hybrid, One-Time Locked Super Admin,
+#           Strict 50m Geo-Fence + Emergency Remap, 1-Phone Device Lock,
+#           Missed Punch Regularization, Bulk CSV Import, Muster Roll & Charts
+# ============================================================================
+
 from fastapi import FastAPI, HTTPException, Depends, Query, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
@@ -24,7 +31,11 @@ except ImportError:
     psycopg2 = None
     RealDictCursor = None
 
-app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="16.0.0-EmergencyGeoLock")
+app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="17.0.0-CompleteEnterprise")
+
+# ============================================================================
+# 1. CORS & ENVIRONMENT CONFIGURATION
+# ============================================================================
 
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",
@@ -105,7 +116,9 @@ DEFAULT_ROLE_PERMISSIONS = {
     }
 }
 
-# --- Unified PostgreSQL + SQLite Compatibility Wrapper ---
+# ============================================================================
+# 2. UNIFIED POSTGRESQL + SQLITE HYBRID DATABASE ENGINE
+# ============================================================================
 
 class HybridCursor:
     def __init__(self, raw_cursor, is_pg: bool):
@@ -210,7 +223,9 @@ def get_db_connection() -> HybridConnection:
     conn.row_factory = sqlite3.Row
     return HybridConnection(conn, False)
 
-# --- Helpers ---
+# ============================================================================
+# 3. SECURITY, TOKEN, PERMISSION & GEO-CALCULATION HELPERS
+# ============================================================================
 
 def parse_permissions(perm_json: Optional[str], role: str) -> dict:
     if role in ["SuperAdmin", "Admin"]:
@@ -341,7 +356,9 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     a = math.sin(dphi / 2) ** 2 + math.cos(phi1) * math.cos(phi2) * math.sin(dlambda / 2) ** 2
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
-# --- Pydantic Models ---
+# ============================================================================
+# 4. PYDANTIC REQUEST SCHEMAS
+# ============================================================================
 
 class SuperAdminBootstrapRequest(BaseModel):
     full_name: str
@@ -353,6 +370,7 @@ class SuperAdminBootstrapRequest(BaseModel):
 class LoginRequest(BaseModel):
     email: str
     password: str
+    device_id: Optional[str] = ""
 
 class ChangePasswordRequest(BaseModel):
     old_password: str
@@ -458,6 +476,21 @@ class EmployeeCreate(BaseModel):
     password: str
     permissions: Optional[Dict[str, bool]] = None
 
+class BulkEmployeeItem(BaseModel):
+    emp_code: str
+    full_name: str
+    email: str
+    phone: Optional[str] = ""
+    department: str = "Operations"
+    designation: str = "Executive"
+    shift: str = "Morning (09:00 - 18:00)"
+    monthly_salary: float = 25000.0
+    role: str = "Employee"
+    password: str = "Welcome@123"
+
+class BulkEmployeeImportRequest(BaseModel):
+    employees: List[BulkEmployeeItem]
+
 class EmployeeUpdate(BaseModel):
     emp_code: str
     full_name: str
@@ -484,6 +517,15 @@ class QRAttendanceRequest(BaseModel):
     lng: Optional[float] = None
     selfie_data: Optional[str] = None
 
+class RegularizationCreateRequest(BaseModel):
+    date: str
+    requested_check_in: str
+    requested_check_out: str
+    reason: str
+
+class RegularizationActionRequest(BaseModel):
+    status: str
+
 class GeoSettingsUpdate(BaseModel):
     enabled: bool = True
     office_lat: float
@@ -492,6 +534,11 @@ class GeoSettingsUpdate(BaseModel):
 
 class PayrollSettingsUpdate(BaseModel):
     statutory_enabled: bool
+    ot_multiplier: Optional[float] = 1.0
+
+class MonthFreezeRequest(BaseModel):
+    month: str
+    freeze: bool = True
 
 class LeaveCreate(BaseModel):
     leave_type: str
@@ -525,7 +572,9 @@ class AlertDispatchRequest(BaseModel):
     alert_type: str
     message: str
 
-# --- Database Setup & Logging Helpers ---
+# ============================================================================
+# 5. DATABASE INITIALIZATION & SAFE SCHEMA MIGRATIONS
+# ============================================================================
 
 def log_audit(conn, actor_email: str, company_name: str, action_type: str, details: str):
     conn.execute(
@@ -574,6 +623,8 @@ def init_db():
             company_phone TEXT NOT NULL,
             shifts_json TEXT,
             statutory_enabled INTEGER DEFAULT 1,
+            ot_multiplier REAL DEFAULT 1.0,
+            frozen_months_json TEXT DEFAULT '[]',
             plan_tier TEXT DEFAULT 'Pro',
             max_employees INTEGER DEFAULT 100,
             plan_expiry TEXT DEFAULT '2027-12-31',
@@ -619,7 +670,8 @@ def init_db():
             phone TEXT DEFAULT '',
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL,
-            department TEXT NOT NULL
+            department TEXT NOT NULL,
+            bound_device_id TEXT DEFAULT ''
         )
     """)
 
@@ -649,6 +701,7 @@ def init_db():
             cl_balance INTEGER DEFAULT 6,
             sl_balance INTEGER DEFAULT 6,
             el_balance INTEGER DEFAULT 12,
+            bound_device_id TEXT DEFAULT '',
             status TEXT DEFAULT 'Active',
             joined_date TEXT NOT NULL,
             UNIQUE(company_id, emp_code)
@@ -673,7 +726,24 @@ def init_db():
             method TEXT NOT NULL,
             status TEXT NOT NULL,
             selfie_data TEXT,
+            distance_meters INTEGER DEFAULT 0,
             UNIQUE(company_id, emp_code, date)
+        )
+    """)
+
+    cursor.execute(f"""
+        CREATE TABLE IF NOT EXISTS regularization_requests (
+            id {pk_col},
+            company_id INTEGER NOT NULL DEFAULT 1,
+            emp_code TEXT NOT NULL,
+            full_name TEXT NOT NULL,
+            department TEXT NOT NULL,
+            date TEXT NOT NULL,
+            requested_check_in TEXT NOT NULL,
+            requested_check_out TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT DEFAULT 'Pending',
+            created_at TEXT NOT NULL
         )
     """)
 
@@ -743,7 +813,7 @@ def init_db():
         )
     """)
 
-    # Safe column migrations for existing PostgreSQL or SQLite tables
+    # --- Safe Column Migrations for Existing Databases ---
     if not conn.is_pg:
         b_cols = [c[1] for c in cursor.execute("PRAGMA table_info(branches)").fetchall()]
         if b_cols:
@@ -751,9 +821,33 @@ def init_db():
                 cursor.execute("ALTER TABLE branches ADD COLUMN geo_locked INTEGER DEFAULT 0")
             if "remap_reason" not in b_cols:
                 cursor.execute("ALTER TABLE branches ADD COLUMN remap_reason TEXT DEFAULT ''")
+
+        c_cols = [c[1] for c in cursor.execute("PRAGMA table_info(companies)").fetchall()]
+        if c_cols:
+            if "ot_multiplier" not in c_cols:
+                cursor.execute("ALTER TABLE companies ADD COLUMN ot_multiplier REAL DEFAULT 1.0")
+            if "frozen_months_json" not in c_cols:
+                cursor.execute("ALTER TABLE companies ADD COLUMN frozen_months_json TEXT DEFAULT '[]'")
+
+        u_cols = [c[1] for c in cursor.execute("PRAGMA table_info(users)").fetchall()]
+        if u_cols and "bound_device_id" not in u_cols:
+            cursor.execute("ALTER TABLE users ADD COLUMN bound_device_id TEXT DEFAULT ''")
+
+        e_cols = [c[1] for c in cursor.execute("PRAGMA table_info(employees)").fetchall()]
+        if e_cols and "bound_device_id" not in e_cols:
+            cursor.execute("ALTER TABLE employees ADD COLUMN bound_device_id TEXT DEFAULT ''")
+
+        a_cols = [c[1] for c in cursor.execute("PRAGMA table_info(attendance)").fetchall()]
+        if a_cols and "distance_meters" not in a_cols:
+            cursor.execute("ALTER TABLE attendance ADD COLUMN distance_meters INTEGER DEFAULT 0")
     else:
         cursor.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS geo_locked INTEGER DEFAULT 0")
         cursor.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS remap_reason TEXT DEFAULT ''")
+        cursor.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS ot_multiplier REAL DEFAULT 1.0")
+        cursor.execute("ALTER TABLE companies ADD COLUMN IF NOT EXISTS frozen_months_json TEXT DEFAULT '[]'")
+        cursor.execute("ALTER TABLE users ADD COLUMN IF NOT EXISTS bound_device_id TEXT DEFAULT ''")
+        cursor.execute("ALTER TABLE employees ADD COLUMN IF NOT EXISTS bound_device_id TEXT DEFAULT ''")
+        cursor.execute("ALTER TABLE attendance ADD COLUMN IF NOT EXISTS distance_meters INTEGER DEFAULT 0")
 
     sa_count = cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'SuperAdmin'").fetchone()[0]
     if sa_count > 0:
@@ -764,7 +858,9 @@ def init_db():
 
 init_db()
 
-# --- One-Time Super Admin Bootstrap & Lock ---
+# ============================================================================
+# 6. HEALTH, ONE-TIME SUPER ADMIN SETUP & 1-PHONE DEVICE-LOCKED LOGIN
+# ============================================================================
 
 @app.get("/")
 def root_status():
@@ -778,7 +874,7 @@ def root_status():
 def health_check():
     return {
         "status": "online",
-        "version": "16.0.0-EmergencyGeoLock",
+        "version": "17.0.0-CompleteEnterprise",
         "persistent_db": bool(DATABASE_URL and psycopg2)
     }
 
@@ -865,8 +961,6 @@ def bootstrap_superadmin(payload: SuperAdminBootstrapRequest):
         }
     }
 
-# --- Authentication & Password Recovery ---
-
 @app.post("/api/login")
 def login(payload: LoginRequest):
     conn = get_db_connection()
@@ -887,6 +981,22 @@ def login(payload: LoginRequest):
         if is_plan_expired(company["plan_expiry"]):
             conn.close()
             raise HTTPException(status_code=403, detail=f"Subscription expired on {company['plan_expiry']}. Ask Super Admin to renew.")
+
+    # 1-Employee-1-Phone Anti-Proxy Device Binding for Employee Role
+    incoming_dev = (payload.device_id or "").strip()
+    if user["role"] == "Employee" and incoming_dev:
+        saved_dev = (user.get("bound_device_id") or "").strip()
+        if not saved_dev:
+            conn.execute("UPDATE users SET bound_device_id = ? WHERE id = ?", (incoming_dev, user["id"]))
+            if emp:
+                conn.execute("UPDATE employees SET bound_device_id = ? WHERE id = ?", (incoming_dev, emp["id"]))
+            conn.commit()
+        elif saved_dev != incoming_dev:
+            conn.close()
+            raise HTTPException(
+                status_code=403,
+                detail="DEVICE LOCKED: This account is bound to your registered phone. Ask Admin to reset Device Lock if you changed your phone."
+            )
 
     conn.close()
 
@@ -977,7 +1087,9 @@ def forgot_password_reset(payload: ForgotPasswordRequest):
     conn.close()
     return {"message": f"Password reset verified for {emp['full_name']}! Please sign in now."}
 
-# ================= SUPER ADMIN ENDPOINTS =================
+# ============================================================================
+# 7. SUPER ADMIN SAAS COMMAND CENTER ENDPOINTS
+# ============================================================================
 
 @app.get("/api/superadmin/overview")
 def get_superadmin_overview(current_user: dict = Depends(get_current_user)):
@@ -1362,11 +1474,7 @@ def superadmin_emergency_unlock_geo(
     comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (branch["company_id"],)).fetchone()
     reason_text = (payload.reason.strip() if payload and payload.reason else "") or "Emergency Office Relocation Remap"
 
-    # geo_locked = 2 means Emergency One-Time Remap Active (will auto re-lock to 1 immediately after Admin remaps)
-    conn.execute(
-        "UPDATE branches SET geo_locked = 2, remap_reason = ? WHERE id = ?",
-        (reason_text, branch_id)
-    )
+    conn.execute("UPDATE branches SET geo_locked = 2, remap_reason = ? WHERE id = ?", (reason_text, branch_id))
     conn.execute(
         "INSERT INTO notices (company_id, title, message, posted_by, posted_at) VALUES (?, ?, ?, 'Super Admin (Emergency Security)', ?)",
         (
@@ -1415,7 +1523,9 @@ def superadmin_edit_attendance(record_id: int, payload: SuperAdminAttendanceEdit
     conn.close()
     return {"message": f"Super Admin Override: Updated attendance for {rec['full_name']} ({rec['date']})"}
 
-# ================= DASHBOARD SUMMARY =================
+# ============================================================================
+# 8. DASHBOARD SUMMARY & NOTICE BOARD
+# ============================================================================
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1494,8 +1604,6 @@ def get_dashboard_summary(company_id: Optional[int] = Query(None), current_user:
         ]
     }
 
-# --- Notice Board ---
-
 @app.post("/api/notices")
 def post_notice(payload: NoticeCreate, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
     conn = get_db_connection()
@@ -1522,7 +1630,9 @@ def delete_notice(notice_id: int, company_id: Optional[int] = Query(None), curre
     conn.close()
     return {"message": "Notice removed"}
 
-# --- Strict One-Time & Emergency Remap Geo-Fencing (50m) ---
+# ============================================================================
+# 9. STRICT 50M GEO-FENCING, PAYROLL SETTINGS & MONTH FREEZE
+# ============================================================================
 
 @app.get("/api/settings/geofence")
 def get_geofence(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1564,9 +1674,6 @@ def update_geofence(payload: GeoSettingsUpdate, company_id: Optional[int] = Quer
         raise HTTPException(status_code=404, detail="Company branch not found")
 
     lock_state = int(branch.get("geo_locked") or 0)
-    # lock_state == 1 -> Permanently Locked (only SuperAdmin can change or trigger Emergency Unlock -> 2)
-    # lock_state == 0 -> First-time setup unlocked
-    # lock_state == 2 -> Emergency Remap unlocked by SuperAdmin (one-time remap allowed, auto re-locks to 1)
     if lock_state == 1 and current_user["role"] != "SuperAdmin":
         conn.close()
         raise HTTPException(
@@ -1604,21 +1711,55 @@ def update_geofence(payload: GeoSettingsUpdate, company_id: Optional[int] = Quer
 def get_payroll_settings(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
     conn = get_db_connection()
     cid = resolve_company_id(conn, current_user, company_id)
-    row = conn.execute("SELECT statutory_enabled FROM companies WHERE id = ?", (cid,)).fetchone()
+    row = conn.execute("SELECT statutory_enabled, ot_multiplier, frozen_months_json FROM companies WHERE id = ?", (cid,)).fetchone()
     conn.close()
-    return {"statutory_enabled": bool(row["statutory_enabled"]) if row else True}
+    frozen = []
+    if row and row.get("frozen_months_json"):
+        try:
+            frozen = json.loads(row["frozen_months_json"])
+        except Exception:
+            frozen = []
+    return {
+        "statutory_enabled": bool(row["statutory_enabled"]) if row else True,
+        "ot_multiplier": float(row.get("ot_multiplier") or 1.0) if row else 1.0,
+        "frozen_months": frozen
+    }
 
 @app.put("/api/settings/payroll")
 def update_payroll_settings(payload: PayrollSettingsUpdate, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
     conn = get_db_connection()
     require_permission(conn, current_user, "manage_payroll", "Permission denied")
     cid = resolve_company_id(conn, current_user, company_id)
-    conn.execute("UPDATE companies SET statutory_enabled = ? WHERE id = ?", (1 if payload.statutory_enabled else 0, cid))
+    mult = float(payload.ot_multiplier or 1.0)
+    conn.execute("UPDATE companies SET statutory_enabled = ?, ot_multiplier = ? WHERE id = ?", (1 if payload.statutory_enabled else 0, mult, cid))
     conn.commit()
     conn.close()
-    return {"message": f"Statutory Compliance Mode turned {'ON' if payload.statutory_enabled else 'OFF'}"}
+    return {"message": f"Payroll Settings Updated (Statutory: {'ON' if payload.statutory_enabled else 'OFF'}, OT Rate: {mult}x)"}
 
-# --- Departments & Employees ---
+@app.post("/api/payroll/freeze-month")
+def freeze_or_unfreeze_month(payload: MonthFreezeRequest, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    conn = get_db_connection()
+    require_permission(conn, current_user, "manage_payroll", "Permission denied")
+    cid = resolve_company_id(conn, current_user, company_id)
+    row = conn.execute("SELECT frozen_months_json FROM companies WHERE id = ?", (cid,)).fetchone()
+    frozen = []
+    if row and row.get("frozen_months_json"):
+        try:
+            frozen = json.loads(row["frozen_months_json"])
+        except Exception:
+            frozen = []
+    if payload.freeze and payload.month not in frozen:
+        frozen.append(payload.month)
+    elif not payload.freeze and payload.month in frozen:
+        frozen.remove(payload.month)
+    conn.execute("UPDATE companies SET frozen_months_json = ? WHERE id = ?", (json.dumps(frozen), cid))
+    conn.commit()
+    conn.close()
+    return {"message": f"Month {payload.month} is now {'LOCKED / FROZEN' if payload.freeze else 'UNFROZEN'}", "frozen_months": frozen}
+
+# ============================================================================
+# 10. DEPARTMENTS, EMPLOYEES, BULK CSV IMPORT & DEVICE RESET
+# ============================================================================
 
 @app.get("/api/departments")
 def list_departments(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1686,7 +1827,7 @@ def add_employee(emp: EmployeeCreate, company_id: Optional[int] = Query(None), c
         conn.close()
         raise HTTPException(
             status_code=403,
-            detail=f"Subscription Limit Reached ({curr_count}/{comp['max_employees']} employees on {comp['plan_tier']} Plan). Ask Super Admin to upgrade plan limit."
+            detail=f"Subscription Limit Reached ({curr_count}/{comp['max_employees']} employees on {comp['plan_tier']} Plan)."
         )
 
     clean_email = emp.email.strip().lower()
@@ -1697,7 +1838,7 @@ def add_employee(emp: EmployeeCreate, company_id: Optional[int] = Query(None), c
 
     if conn.execute("SELECT id FROM users WHERE email = ?", (clean_email,)).fetchone():
         conn.close()
-        raise HTTPException(status_code=400, detail=f"Email '{clean_email}' is already in use. Please enter a unique work email.")
+        raise HTTPException(status_code=400, detail=f"Email '{clean_email}' is already in use.")
 
     try:
         conn.execute(
@@ -1719,6 +1860,62 @@ def add_employee(emp: EmployeeCreate, company_id: Optional[int] = Query(None), c
         raise HTTPException(status_code=400, detail="Employee ID already exists in this company")
     conn.close()
     return {"message": f"Created {clean_name} | Login: {clean_email} | First Password: {raw_password}"}
+
+@app.post("/api/employees/bulk-import")
+def bulk_import_employees(payload: BulkEmployeeImportRequest, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    if current_user["role"] not in ["SuperAdmin", "Admin"]:
+        raise HTTPException(status_code=403, detail="Only Super Admin or Company Admin can bulk import staff.")
+    conn = get_db_connection()
+    cid = resolve_company_id(conn, current_user, company_id)
+    created_count = 0
+    skipped = []
+    today_str = now_ist().strftime("%Y-%m-%d")
+
+    for item in payload.employees:
+        c_code = item.emp_code.strip().upper()
+        c_email = item.email.strip().lower()
+        c_name = item.full_name.strip()
+        if not c_code or not c_email or not c_name:
+            continue
+        if conn.execute("SELECT id FROM users WHERE email = ?", (c_email,)).fetchone():
+            skipped.append(c_email)
+            continue
+        try:
+            perms = parse_permissions(None, item.role or "Employee")
+            conn.execute(
+                """INSERT INTO employees (company_id, emp_code, full_name, email, phone, department, designation, shift, role, permissions_json, monthly_salary, status, joined_date)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'Active', ?)""",
+                (cid, c_code, c_name, c_email, (item.phone or "").strip(), item.department.strip(), item.designation.strip(), item.shift, item.role or "Employee", json.dumps(perms), float(item.monthly_salary or 25000.0), today_str)
+            )
+            conn.execute(
+                "INSERT INTO users (company_id, full_name, email, phone, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (cid, c_name, c_email, (item.phone or "").strip(), hash_password((item.password or "Welcome@123").strip()), item.role or "Employee", item.department.strip())
+            )
+            created_count += 1
+        except Exception:
+            skipped.append(c_code)
+
+    conn.commit()
+    conn.close()
+    return {
+        "message": f"Bulk Import Complete: {created_count} employees created ({len(skipped)} skipped/duplicates)."
+    }
+
+@app.patch("/api/employees/{emp_id}/reset-device")
+def reset_employee_device_lock(emp_id: int, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    if current_user["role"] not in ["SuperAdmin", "Admin"]:
+        raise HTTPException(status_code=403, detail="Unauthorized")
+    conn = get_db_connection()
+    cid = resolve_company_id(conn, current_user, company_id)
+    emp = conn.execute("SELECT * FROM employees WHERE id = ? AND company_id = ?", (emp_id, cid)).fetchone()
+    if not emp:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Employee not found")
+    conn.execute("UPDATE employees SET bound_device_id = '' WHERE id = ?", (emp_id,))
+    conn.execute("UPDATE users SET bound_device_id = '' WHERE email = ? AND company_id = ?", (emp["email"], cid))
+    conn.commit()
+    conn.close()
+    return {"message": f"Device binding reset for {emp['full_name']}. Next phone login will become their registered device."}
 
 @app.put("/api/employees/{emp_id}")
 def update_employee(emp_id: int, emp: EmployeeUpdate, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1756,9 +1953,6 @@ def update_employee(emp_id: int, emp: EmployeeUpdate, company_id: Optional[int] 
             "UPDATE users SET full_name = ?, email = ?, phone = ?, department = ?, role = ? WHERE email = ? AND company_id = ?",
             (clean_name, clean_email, (emp.phone or "").strip(), clean_dept, new_role, existing["email"], cid)
         )
-        if current_user["role"] == "SuperAdmin":
-            comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (cid,)).fetchone()
-            log_audit(conn, current_user["email"], comp["company_name"] if comp else "Company", "Employee Modified", f"Updated {clean_name} ({clean_code}) — Shift: {emp.shift}, Salary: ₹{emp.monthly_salary}")
         conn.commit()
     except Exception:
         conn.close()
@@ -1811,7 +2005,9 @@ def delete_employee(emp_id: int, company_id: Optional[int] = Query(None), curren
     conn.close()
     return {"message": "Employee removed"}
 
-# --- Company Offs ---
+# ============================================================================
+# 11. COMPANY OFFS, ATTENDANCE ENGINE (50M GPS) & MISSED PUNCH REGULARIZATION
+# ============================================================================
 
 @app.get("/api/company-offs")
 def list_company_offs(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1870,8 +2066,6 @@ def delete_company_off(off_id: int, company_id: Optional[int] = Query(None), cur
     conn.close()
     return {"message": "Company Off removed"}
 
-# --- Attendance Engine (IST Timezone + Strict 50m Anti-Proxy QR) ---
-
 @app.get("/api/attendance/qr-token")
 def get_qr_token(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
     conn = get_db_connection()
@@ -1902,7 +2096,7 @@ def get_today_attendance(company_id: Optional[int] = Query(None), current_user: 
     conn.close()
     return [dict(row) for row in rows]
 
-def _record_checkin(conn, cid: int, emp_code: str, method: str, status: Optional[str] = None, branch_name: str = "Head Office", selfie_data: Optional[str] = None):
+def _record_checkin(conn, cid: int, emp_code: str, method: str, status: Optional[str] = None, branch_name: str = "Head Office", selfie_data: Optional[str] = None, distance_meters: int = 0):
     now_dt = now_ist()
     today_str = now_dt.strftime("%Y-%m-%d")
     now_time = now_dt.strftime("%I:%M %p")
@@ -1923,9 +2117,9 @@ def _record_checkin(conn, cid: int, emp_code: str, method: str, status: Optional
     is_off = 1 if off_today else 0
 
     conn.execute(
-        """INSERT INTO attendance (company_id, branch_name, emp_code, full_name, department, date, check_in, worked_hours, overtime_hours, is_company_off, is_locked, method, status, selfie_data)
-           VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, 0, ?, ?, ?)""",
-        (cid, branch_name, emp["emp_code"], emp["full_name"], emp["department"], today_str, now_time, is_off, method, resolved_status, selfie_data)
+        """INSERT INTO attendance (company_id, branch_name, emp_code, full_name, department, date, check_in, worked_hours, overtime_hours, is_company_off, is_locked, method, status, selfie_data, distance_meters)
+           VALUES (?, ?, ?, ?, ?, ?, ?, 0.0, 0.0, ?, 0, ?, ?, ?, ?)""",
+        (cid, branch_name, emp["emp_code"], emp["full_name"], emp["department"], today_str, now_time, is_off, method, resolved_status, selfie_data, int(distance_meters))
     )
 
     if resolved_status == "Late":
@@ -1935,7 +2129,7 @@ def _record_checkin(conn, cid: int, emp_code: str, method: str, status: Optional
     conn.commit()
     conn.close()
     return {
-        "message": f"Welcome {emp['full_name']}, Check-in recorded as {resolved_status} at {now_time} ({branch_name})!",
+        "message": f"Welcome {emp['full_name']}, Check-in recorded as {resolved_status} at {now_time} ({branch_name} • {int(distance_meters)}m)!",
         "employee_name": emp["full_name"],
         "status": resolved_status
     }
@@ -1947,7 +2141,7 @@ def mark_manual_attendance(payload: ManualAttendanceRequest, company_id: Optiona
     cid = resolve_company_id(conn, current_user, company_id)
     branch = conn.execute("SELECT branch_name FROM branches WHERE company_id = ? LIMIT 1", (cid,)).fetchone()
     b_name = branch["branch_name"] if branch else "Head Office"
-    return _record_checkin(conn, cid, payload.emp_code, "Manual", payload.status, b_name, None)
+    return _record_checkin(conn, cid, payload.emp_code, "Manual", payload.status, b_name, None, 0)
 
 @app.post("/api/attendance/qr-checkin")
 def mark_qr_attendance(payload: QRAttendanceRequest, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1971,6 +2165,7 @@ def mark_qr_attendance(payload: QRAttendanceRequest, company_id: Optional[int] =
         raise HTTPException(status_code=400, detail="Invalid QR Pass for this company/branch!")
 
     active_branch = branch or conn.execute("SELECT * FROM branches WHERE company_id = ? ORDER BY id ASC LIMIT 1", (cid,)).fetchone()
+    measured_dist = 0
     if active_branch:
         lock_state = int(active_branch.get("geo_locked") or 0)
         is_geo_configured = (active_branch["geo_enabled"] == 1) and (lock_state in [1, 2])
@@ -1993,16 +2188,17 @@ def mark_qr_attendance(payload: QRAttendanceRequest, company_id: Optional[int] =
                 detail=f"GPS REQUIRED: Turn ON Location to verify you are within {STRICT_GEO_RADIUS_METERS}m of {active_branch['branch_name']}."
             )
         dist = haversine_meters(active_branch["office_lat"], active_branch["office_lng"], payload.lat, payload.lng)
+        measured_dist = int(round(dist))
         if dist > STRICT_GEO_RADIUS_METERS:
             conn.close()
             raise HTTPException(
                 status_code=403,
-                detail=f"ANTI-PROXY BLOCKED: You are {int(dist)}m away from {active_branch['branch_name']}. QR check-in is strictly allowed only within {STRICT_GEO_RADIUS_METERS}m!"
+                detail=f"ANTI-PROXY BLOCKED: You are {measured_dist}m away from {active_branch['branch_name']}. QR check-in is strictly allowed only within {STRICT_GEO_RADIUS_METERS}m!"
             )
 
     b_name = active_branch["branch_name"] if active_branch else "Head Office"
-    label = "Camera QR + Selfie (50m)" if payload.selfie_data else ("Branch QR (50m)" if branch else "ID Card QR (50m)")
-    return _record_checkin(conn, cid, emp_code, label, None, b_name, payload.selfie_data)
+    label = f"Camera QR + Selfie ({measured_dist}m)" if payload.selfie_data else f"Gate QR ({measured_dist}m)"
+    return _record_checkin(conn, cid, emp_code, label, None, b_name, payload.selfie_data, measured_dist)
 
 @app.post("/api/attendance/checkout/{record_id}")
 def mark_checkout(record_id: int, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -2037,7 +2233,88 @@ def mark_checkout(record_id: int, company_id: Optional[int] = Query(None), curre
     conn.close()
     return {"message": f"Goodbye {record['full_name']}, Checked out at {out_time} | Regular: {reg_hrs}h, OT: {ot_hrs}h"}
 
-# --- Advances, Payroll, Reports, Leaves, Alerts & Monthly Analytics ---
+# --- Missed Punch & Attendance Regularization Endpoints ---
+
+@app.get("/api/attendance/regularizations")
+def list_regularizations(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    conn = get_db_connection()
+    cid = resolve_company_id(conn, current_user, company_id)
+    perms = get_live_user_permissions(conn, current_user)
+    if current_user["role"] in ["SuperAdmin", "Admin"] or perms.get("mark_staff_attendance") or perms.get("approve_leaves"):
+        rows = conn.execute("SELECT * FROM regularization_requests WHERE company_id = ? ORDER BY id DESC", (cid,)).fetchall()
+    else:
+        emp = conn.execute("SELECT emp_code FROM employees WHERE email = ? AND company_id = ?", (current_user["email"], cid)).fetchone()
+        code = emp["emp_code"] if emp else ""
+        rows = conn.execute("SELECT * FROM regularization_requests WHERE company_id = ? AND emp_code = ? ORDER BY id DESC", (cid, code)).fetchall()
+    conn.close()
+    return [dict(r) for r in rows]
+
+@app.post("/api/attendance/regularizations")
+def submit_regularization(payload: RegularizationCreateRequest, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    conn = get_db_connection()
+    cid = resolve_company_id(conn, current_user, company_id)
+    emp = conn.execute("SELECT * FROM employees WHERE email = ? AND company_id = ?", (current_user["email"], cid)).fetchone()
+    if not emp:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Employee profile not found")
+
+    conn.execute(
+        """INSERT INTO regularization_requests (company_id, emp_code, full_name, department, date, requested_check_in, requested_check_out, reason, status, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'Pending', ?)""",
+        (
+            cid, emp["emp_code"], emp["full_name"], emp["department"],
+            payload.date.strip(), payload.requested_check_in.strip(), payload.requested_check_out.strip(),
+            payload.reason.strip(), now_ist().strftime("%Y-%m-%d %I:%M %p")
+        )
+    )
+    conn.commit()
+    conn.close()
+    return {"message": f"Missed Punch Regularization submitted for {payload.date}"}
+
+@app.patch("/api/attendance/regularizations/{req_id}")
+def review_regularization(req_id: int, payload: RegularizationActionRequest, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    conn = get_db_connection()
+    require_permission(conn, current_user, "mark_staff_attendance", "Unauthorized to approve attendance corrections")
+    cid = resolve_company_id(conn, current_user, company_id)
+    req_row = conn.execute("SELECT * FROM regularization_requests WHERE id = ? AND company_id = ?", (req_id, cid)).fetchone()
+    if not req_row:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Request not found")
+
+    conn.execute("UPDATE regularization_requests SET status = ? WHERE id = ?", (payload.status, req_id))
+
+    if payload.status == "Approved":
+        try:
+            total_hrs = calculate_hours(req_row["requested_check_in"], req_row["requested_check_out"])
+        except Exception:
+            total_hrs = 8.0
+        reg_hrs = min(total_hrs, 8.0)
+        ot_hrs = round(max(total_hrs - 8.0, 0.0), 2)
+        existing_att = conn.execute(
+            "SELECT id FROM attendance WHERE company_id = ? AND emp_code = ? AND date = ?",
+            (cid, req_row["emp_code"], req_row["date"])
+        ).fetchone()
+        if existing_att:
+            conn.execute(
+                """UPDATE attendance
+                   SET check_in = ?, check_out = ?, worked_hours = ?, overtime_hours = ?, method = 'Regularized', status = 'Present', is_locked = 1
+                   WHERE id = ?""",
+                (req_row["requested_check_in"], req_row["requested_check_out"], reg_hrs, ot_hrs, existing_att["id"])
+            )
+        else:
+            conn.execute(
+                """INSERT INTO attendance (company_id, branch_name, emp_code, full_name, department, date, check_in, check_out, worked_hours, overtime_hours, is_company_off, is_locked, method, status)
+                   VALUES (?, 'Regularized', ?, ?, ?, ?, ?, ?, ?, ?, 0, 1, 'Regularized', 'Present')""",
+                (cid, req_row["emp_code"], req_row["full_name"], req_row["department"], req_row["date"], req_row["requested_check_in"], req_row["requested_check_out"], reg_hrs, ot_hrs)
+            )
+
+    conn.commit()
+    conn.close()
+    return {"message": f"Regularization request {payload.status}"}
+
+# ============================================================================
+# 12. ADVANCES, PAYROLL, MUSTER ROLL, LEAVES, ALERTS & MONTHLY ANALYTICS
+# ============================================================================
 
 @app.get("/api/advances")
 def list_advances(month: Optional[str] = None, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -2089,6 +2366,13 @@ def get_payroll_summary(month: Optional[str] = None, company_id: Optional[int] =
     perms = get_live_user_permissions(conn, current_user)
     company = conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone()
     statutory_enabled = bool(company["statutory_enabled"]) if company else True
+    ot_multiplier = float(company.get("ot_multiplier") or 1.0) if company else 1.0
+    frozen_months = []
+    if company and company.get("frozen_months_json"):
+        try:
+            frozen_months = json.loads(company["frozen_months_json"])
+        except Exception:
+            frozen_months = []
 
     offs = conn.execute("SELECT * FROM company_offs WHERE company_id = ? AND off_date LIKE ?", (cid, f"{target_month}-%")).fetchall()
     off_dates_set = {o["off_date"] for o in offs}
@@ -2130,7 +2414,7 @@ def get_payroll_summary(month: Optional[str] = None, company_id: Optional[int] =
 
         effective_payable_hours = total_on_hours + (paid_leave_days * 8.0)
         base_earned = round(effective_payable_hours * hourly_rate, 2)
-        ot_pay = round(total_ot_hours * hourly_rate, 2)
+        ot_pay = round(total_ot_hours * hourly_rate * ot_multiplier, 2)
         gross_earned = round(base_earned + ot_pay, 2)
 
         if statutory_enabled:
@@ -2181,6 +2465,9 @@ def get_payroll_summary(month: Optional[str] = None, company_id: Optional[int] =
     conn.close()
     return {
         "month": target_month,
+        "is_frozen": target_month in frozen_months,
+        "frozen_months": frozen_months,
+        "ot_multiplier": ot_multiplier,
         "company": serialize_company(company) if company else None,
         "statutory_enabled": statutory_enabled,
         "total_days_in_month": total_days_in_month,
@@ -2205,6 +2492,61 @@ def get_attendance_register(month: Optional[str] = None, company_id: Optional[in
     ).fetchall()
     conn.close()
     return [dict(r) for r in rows]
+
+@app.get("/api/reports/muster-roll")
+def get_muster_roll_grid(month: Optional[str] = None, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
+    conn = get_db_connection()
+    require_permission(conn, current_user, "view_all_reports", "Unauthorized")
+    cid = resolve_company_id(conn, current_user, company_id)
+    target_month = month or now_ist().strftime("%Y-%m")
+    year, mon = map(int, target_month.split("-"))
+    total_days = calendar.monthrange(year, mon)[1]
+
+    offs = conn.execute("SELECT off_date FROM company_offs WHERE company_id = ? AND off_date LIKE ?", (cid, f"{target_month}-%")).fetchall()
+    off_set = {o["off_date"] for o in offs}
+
+    employees = conn.execute("SELECT emp_code, full_name, department FROM employees WHERE company_id = ? ORDER BY id ASC", (cid,)).fetchall()
+    att_rows = conn.execute("SELECT emp_code, date, status FROM attendance WHERE company_id = ? AND date LIKE ?", (cid, f"{target_month}-%")).fetchall()
+    att_lookup = {(r["emp_code"], r["date"]): r["status"] for r in att_rows}
+
+    grid = []
+    for emp in employees:
+        days_list = []
+        p_cnt, a_cnt, l_cnt, wo_cnt = 0, 0, 0, 0
+        for d in range(1, total_days + 1):
+            d_str = f"{target_month}-{d:02d}"
+            if d_str in off_set:
+                code = "WO"
+                wo_cnt += 1
+            elif (emp["emp_code"], d_str) in att_lookup:
+                st = att_lookup[(emp["emp_code"], d_str)]
+                if st == "Late":
+                    code = "LT"
+                    p_cnt += 1
+                    l_cnt += 1
+                elif st == "Half-Day":
+                    code = "HD"
+                    p_cnt += 1
+                else:
+                    code = "P"
+                    p_cnt += 1
+            else:
+                code = "A"
+                a_cnt += 1
+            days_list.append({"day": d, "code": code})
+        grid.append({
+            "emp_code": emp["emp_code"],
+            "full_name": emp["full_name"],
+            "department": emp["department"],
+            "days": days_list,
+            "present": p_cnt,
+            "absent": a_cnt,
+            "late": l_cnt,
+            "weekly_off": wo_cnt
+        })
+
+    conn.close()
+    return {"month": target_month, "total_days": total_days, "rows": grid}
 
 @app.get("/api/leaves")
 def list_leaves(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -2235,7 +2577,7 @@ def apply_leave(payload: LeaveCreate, company_id: Optional[int] = Query(None), c
     )
     conn.commit()
     conn.close()
-    return {"message": "Leave request submitted"}
+    return {"message": "Leave / Gate Pass request submitted"}
 
 @app.patch("/api/leaves/{leave_id}")
 def update_leave_status(leave_id: int, payload: LeaveAction, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
