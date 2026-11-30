@@ -17,7 +17,14 @@ import re
 import shutil
 from datetime import datetime, timedelta, timezone
 
-app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="13.0.0-ProductionCore")
+try:
+    import psycopg2
+    from psycopg2.extras import RealDictCursor
+except ImportError:
+    psycopg2 = None
+    RealDictCursor = None
+
+app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="15.0.0-PostgresCloud")
 
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",
@@ -32,10 +39,15 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_NAME = os.getenv("ATTENDIFY_DB_PATH", "attendify.db")
 SECRET_KEY = os.getenv("ATTENDIFY_SECRET_KEY", "attendify-super-secret-dev-key-change-in-prod")
 GRACE_MINUTES = 15
+IST = timezone(timedelta(hours=5, minutes=30))
 security = HTTPBearer()
+
+def now_ist() -> datetime:
+    return datetime.now(IST)
 
 DEFAULT_SHIFTS = [
     "Morning (09:00 - 18:00)",
@@ -92,6 +104,113 @@ DEFAULT_ROLE_PERMISSIONS = {
     }
 }
 
+# --- Unified PostgreSQL + SQLite Compatibility Wrapper ---
+
+class HybridCursor:
+    def __init__(self, raw_cursor, is_pg: bool):
+        self._cur = raw_cursor
+        self._is_pg = is_pg
+        self.lastrowid = None
+        self.rowcount = 0
+
+    def _adapt_sql(self, sql: str) -> str:
+        if not self._is_pg:
+            return sql
+        adapted = sql.replace("?", "%s")
+        adapted = re.sub(
+            r"INSERT\s+OR\s+IGNORE\s+INTO\s+([a-zA-Z0-9_]+)\s*\(([^)]+)\)\s*VALUES\s*\(([^)]+)\)",
+            r"INSERT INTO \1 (\2) VALUES (\3) ON CONFLICT DO NOTHING",
+            adapted,
+            flags=re.IGNORECASE
+        )
+        adapted = re.sub(
+            r"INSERT\s+OR\s+REPLACE\s+INTO\s+system_config\s*\(\s*key\s*,\s*value\s*\)\s*VALUES\s*\(([^)]+)\)",
+            r"INSERT INTO system_config (key, value) VALUES (\1) ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value",
+            adapted,
+            flags=re.IGNORECASE
+        )
+        return adapted
+
+    def execute(self, sql: str, params=()):
+        adapted = self._adapt_sql(sql)
+        is_insert = (
+            self._is_pg
+            and bool(re.match(r"^\s*INSERT\s+INTO\s+", adapted, re.IGNORECASE))
+            and "ON CONFLICT" not in adapted.upper()
+            and "RETURNING" not in adapted.upper()
+        )
+        if is_insert:
+            adapted_ret = adapted.rstrip().rstrip(";") + " RETURNING id"
+            try:
+                self._cur.execute(adapted_ret, params)
+                row = self._cur.fetchone()
+                if row:
+                    self.lastrowid = row["id"] if isinstance(row, dict) else row[0]
+                self.rowcount = self._cur.rowcount
+                return self
+            except Exception:
+                self._cur.connection.rollback()
+        self._cur.execute(adapted, params)
+        self.rowcount = self._cur.rowcount
+        return self
+
+    def executemany(self, sql: str, seq_of_params):
+        adapted = self._adapt_sql(sql)
+        self._cur.executemany(adapted, seq_of_params)
+        self.rowcount = self._cur.rowcount
+        return self
+
+    def fetchone(self):
+        row = self._cur.fetchone()
+        if row is None:
+            return None
+        if self._is_pg and isinstance(row, dict):
+            return DualRow(row)
+        return row
+
+    def fetchall(self):
+        rows = self._cur.fetchall()
+        if self._is_pg:
+            return [DualRow(r) if isinstance(r, dict) else r for r in rows]
+        return rows
+
+class DualRow(dict):
+    def __getitem__(self, key):
+        if isinstance(key, int):
+            return list(self.values())[key]
+        return super().__getitem__(key)
+
+class HybridConnection:
+    def __init__(self, raw_conn, is_pg: bool):
+        self._conn = raw_conn
+        self.is_pg = is_pg
+
+    def cursor(self):
+        if self.is_pg:
+            return HybridCursor(self._conn.cursor(cursor_factory=RealDictCursor), True)
+        return HybridCursor(self._conn.cursor(), False)
+
+    def execute(self, sql: str, params=()):
+        cur = self.cursor()
+        cur.execute(sql, params)
+        return cur
+
+    def commit(self):
+        self._conn.commit()
+
+    def close(self):
+        self._conn.close()
+
+def get_db_connection() -> HybridConnection:
+    if DATABASE_URL and psycopg2 is not None:
+        conn = psycopg2.connect(DATABASE_URL)
+        return HybridConnection(conn, True)
+    conn = sqlite3.connect(DB_NAME)
+    conn.row_factory = sqlite3.Row
+    return HybridConnection(conn, False)
+
+# --- Helpers ---
+
 def parse_permissions(perm_json: Optional[str], role: str) -> dict:
     if role in ["SuperAdmin", "Admin"]:
         return DEFAULT_ROLE_PERMISSIONS["Admin"].copy()
@@ -134,7 +253,7 @@ def evaluate_shift_status(shift_str: Optional[str], now_dt: datetime, grace_mins
 def is_plan_expired(plan_expiry: Optional[str]) -> bool:
     if not plan_expiry:
         return False
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_ist().strftime("%Y-%m-%d")
     return today_str > plan_expiry.strip()
 
 def hash_password(password: str) -> str:
@@ -182,7 +301,7 @@ def resolve_company_id(conn, current_user: dict, requested_company_id: Optional[
         if requested_company_id and int(requested_company_id) > 0:
             return int(requested_company_id)
         first_co = conn.execute("SELECT id FROM companies ORDER BY id ASC LIMIT 1").fetchone()
-        return int(first_co["id"]) if first_co else 1
+        return int(first_co["id"]) if first_co else 0
 
     db_user = conn.execute("SELECT company_id FROM users WHERE id = ? AND email = ?", (int(current_user["sub"]), current_user["email"])).fetchone()
     if not db_user:
@@ -222,6 +341,13 @@ def haversine_meters(lat1: float, lon1: float, lat2: float, lon2: float) -> floa
     return r * 2 * math.atan2(math.sqrt(a), math.sqrt(1 - a))
 
 # --- Pydantic Models ---
+
+class SuperAdminBootstrapRequest(BaseModel):
+    full_name: str
+    organization_name: str
+    email: str
+    phone: str
+    password: str
 
 class LoginRequest(BaseModel):
     email: str
@@ -397,23 +523,18 @@ class AlertDispatchRequest(BaseModel):
 
 # --- Database Setup & Logging Helpers ---
 
-def get_db_connection():
-    conn = sqlite3.connect(DB_NAME)
-    conn.row_factory = sqlite3.Row
-    return conn
-
 def log_audit(conn, actor_email: str, company_name: str, action_type: str, details: str):
     conn.execute(
         """INSERT INTO audit_logs (actor_email, company_name, action_type, details, created_at)
            VALUES (?, ?, ?, ?, ?)""",
-        (actor_email, company_name, action_type, details, datetime.now().strftime("%Y-%m-%d %I:%M %p"))
+        (actor_email, company_name, action_type, details, now_ist().strftime("%Y-%m-%d %I:%M %p"))
     )
 
 def log_system_alert(conn, company_id: int, emp_code: str, recipient_name: str, contact: str, channel: str, alert_type: str, message: str):
     conn.execute(
         """INSERT INTO alert_logs (company_id, emp_code, recipient_name, contact, channel, alert_type, message, status, sent_at)
            VALUES (?, ?, ?, ?, ?, ?, ?, 'Dispatched', ?)""",
-        (company_id, emp_code, recipient_name, contact, channel, alert_type, message, datetime.now().strftime("%Y-%m-%d %I:%M %p"))
+        (company_id, emp_code, recipient_name, contact, channel, alert_type, message, now_ist().strftime("%Y-%m-%d %I:%M %p"))
     )
 
 def serialize_company(row) -> dict:
@@ -425,10 +546,18 @@ def serialize_company(row) -> dict:
 def init_db():
     conn = get_db_connection()
     cursor = conn.cursor()
+    pk_col = "SERIAL PRIMARY KEY" if conn.is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
 
     cursor.execute("""
+        CREATE TABLE IF NOT EXISTS system_config (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        )
+    """)
+
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS companies (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_code TEXT UNIQUE NOT NULL,
             company_name TEXT NOT NULL,
             gst_number TEXT NOT NULL,
@@ -449,9 +578,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS audit_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             actor_email TEXT NOT NULL,
             company_name TEXT NOT NULL,
             action_type TEXT NOT NULL,
@@ -460,9 +589,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS branches (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL,
             branch_code TEXT NOT NULL,
             branch_name TEXT NOT NULL,
@@ -475,30 +604,31 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS users (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            company_id INTEGER DEFAULT 1,
+            id {pk_col},
+            company_id INTEGER DEFAULT 0,
             full_name TEXT NOT NULL,
             email TEXT UNIQUE NOT NULL,
+            phone TEXT DEFAULT '',
             password_hash TEXT NOT NULL,
             role TEXT NOT NULL,
             department TEXT NOT NULL
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS departments (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             name TEXT NOT NULL,
             UNIQUE(company_id, name)
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS employees (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             emp_code TEXT NOT NULL,
             full_name TEXT NOT NULL,
@@ -519,9 +649,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS attendance (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             branch_name TEXT DEFAULT 'Head Office',
             emp_code TEXT NOT NULL,
@@ -541,9 +671,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS leaves (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             applicant_name TEXT NOT NULL,
             applicant_email TEXT NOT NULL,
@@ -557,9 +687,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS company_offs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             off_date TEXT NOT NULL,
             title TEXT NOT NULL,
@@ -568,9 +698,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS advances (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             emp_code TEXT NOT NULL,
             full_name TEXT NOT NULL,
@@ -581,9 +711,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS notices (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             title TEXT NOT NULL,
             message TEXT NOT NULL,
@@ -592,9 +722,9 @@ def init_db():
         )
     """)
 
-    cursor.execute("""
+    cursor.execute(f"""
         CREATE TABLE IF NOT EXISTS alert_logs (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            id {pk_col},
             company_id INTEGER NOT NULL DEFAULT 1,
             emp_code TEXT NOT NULL,
             recipient_name TEXT NOT NULL,
@@ -607,89 +737,117 @@ def init_db():
         )
     """)
 
-    existing_comp_cols = [col[1] for col in cursor.execute("PRAGMA table_info(companies)").fetchall()]
-    if existing_comp_cols:
-        if "shifts_json" not in existing_comp_cols:
-            cursor.execute("ALTER TABLE companies ADD COLUMN shifts_json TEXT")
-            cursor.execute("UPDATE companies SET shifts_json = ? WHERE shifts_json IS NULL", (json.dumps(DEFAULT_SHIFTS),))
-        if "plan_tier" not in existing_comp_cols:
-            cursor.execute("ALTER TABLE companies ADD COLUMN plan_tier TEXT DEFAULT 'Pro'")
-        if "max_employees" not in existing_comp_cols:
-            cursor.execute("ALTER TABLE companies ADD COLUMN max_employees INTEGER DEFAULT 100")
-        if "plan_expiry" not in existing_comp_cols:
-            cursor.execute("ALTER TABLE companies ADD COLUMN plan_expiry TEXT DEFAULT '2027-12-31'")
-
-    cursor.execute("SELECT COUNT(*) FROM companies")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute(
-            """INSERT INTO companies (id, company_code, company_name, gst_number, pan_number, address, city, state, pincode, company_email, company_phone, shifts_json, statutory_enabled, plan_tier, max_employees, plan_expiry, status, created_at)
-               VALUES (1, 'AT-01', 'AT World Stainless Pvt. Ltd.', '07AABCA1234F1Z5', 'AABCA1234F', 'A-30, Sector 1, Bawana Industrial Area', 'New Delhi', 'Delhi', '110039', 'info@atworld.in', '9811000001', ?, 1, 'Enterprise', 250, '2027-12-31', 'Active', ?)""",
-            (json.dumps(DEFAULT_SHIFTS), datetime.now().strftime("%Y-%m-%d"))
-        )
-        cursor.execute(
-            """INSERT INTO branches (company_id, branch_code, branch_name, address, qr_code, geo_enabled, office_lat, office_lng, radius_meters)
-               VALUES (1, 'BR-01', 'Bawana Head Office & Plant', 'A-30, Sector 1, Bawana Industrial Area, New Delhi', 'ATTENDIFY-AT01-GATE-01', 0, 28.7985, 77.0432, 200)"""
-        )
-
-    # Guarantee Super Admin & Demo Accounts exist with valid pbkdf2 hashes
-    default_users = [
-        (0, "Platform Super Admin", "superadmin@attendify.com", hash_password("super123"), "SuperAdmin", "SaaS Command Center"),
-        (1, "Vikramaditya Admin", "admin@attendify.com", hash_password("admin123"), "Admin", "Management"),
-        (1, "Priya Verma", "hr@attendify.com", hash_password("hr123"), "HR", "Human Resources"),
-        (1, "Aarav Sharma", "employee@attendify.com", hash_password("emp123"), "Employee", "Production"),
-    ]
-    for cid_val, fname, mail, phash, rname, dept in default_users:
-        existing_u = cursor.execute("SELECT id, password_hash FROM users WHERE LOWER(email) = ?", (mail,)).fetchone()
-        if not existing_u:
-            cursor.execute(
-                "INSERT INTO users (company_id, full_name, email, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?)",
-                (cid_val, fname, mail, phash, rname, dept)
-            )
-        elif mail == "superadmin@attendify.com" or not (existing_u[1] or "").startswith("pbkdf2$"):
-            cursor.execute(
-                "UPDATE users SET email = ?, password_hash = ?, role = ?, company_id = ? WHERE id = ?",
-                (mail, phash, rname, cid_val, existing_u[0])
-            )
-
-    cursor.execute("SELECT COUNT(*) FROM departments")
-    if cursor.fetchone()[0] == 0:
-        for d in ["Management", "Human Resources", "Production", "Sales & Dispatch", "Accounts"]:
-            cursor.execute("INSERT INTO departments (company_id, name) VALUES (1, ?)", (d,))
-
-    cursor.execute("SELECT COUNT(*) FROM employees")
-    if cursor.fetchone()[0] == 0:
-        default_employees = [
-            (1, "EMP-1000", "Vikramaditya Admin", "admin@attendify.com", "9876543200", "Management", "Director / Company Admin", "Morning (09:00 - 18:00)", "Admin", json.dumps(DEFAULT_ROLE_PERMISSIONS["Admin"]), 90000.0, 6, 6, 12, "Active", "2024-01-01"),
-            (1, "EMP-1001", "Priya Verma", "hr@attendify.com", "9876543211", "Human Resources", "HR Manager", "Morning (09:00 - 18:00)", "HR", json.dumps(DEFAULT_ROLE_PERMISSIONS["HR"]), 42000.0, 6, 6, 12, "Active", "2025-02-15"),
-            (1, "EMP-1002", "Aarav Sharma", "employee@attendify.com", "9876543210", "Production", "Senior Supervisor", "Morning (09:00 - 18:00)", "Employee", json.dumps(DEFAULT_ROLE_PERMISSIONS["Employee"]), 35000.0, 6, 6, 12, "Active", "2025-04-10"),
-        ]
-        cursor.executemany(
-            """INSERT INTO employees (company_id, emp_code, full_name, email, phone, department, designation, shift, role, permissions_json, monthly_salary, cl_balance, sl_balance, el_balance, status, joined_date)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            default_employees
-        )
-
-    cursor.execute("SELECT COUNT(*) FROM notices")
-    if cursor.fetchone()[0] == 0:
-        cursor.execute(
-            "INSERT INTO notices (company_id, title, message, posted_by, posted_at) VALUES (1, ?, ?, ?, ?)",
-            ("Shift-Aware Attendance & Expiry Protection", "Late marks now calculate dynamically from each employee's assigned shift start time (+15m grace).", "Super Admin", datetime.now().strftime("%Y-%m-%d %I:%M %p"))
-        )
+    sa_count = cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'SuperAdmin'").fetchone()[0]
+    if sa_count > 0:
+        cursor.execute("INSERT OR IGNORE INTO system_config (key, value) VALUES ('superadmin_locked', '1')")
 
     conn.commit()
     conn.close()
 
 init_db()
 
-# --- Authentication & 4-Factor Password Recovery ---
+# --- One-Time Super Admin Bootstrap & Lock ---
 
 @app.get("/")
 def root_status():
-    return {"service": "ATTENDIFY API", "status": "Live"}
+    return {
+        "service": "ATTENDIFY API",
+        "status": "Live",
+        "database": "PostgreSQL Cloud" if (DATABASE_URL and psycopg2) else "Local SQLite"
+    }
 
 @app.get("/api/health")
 def health_check():
-    return {"status": "online", "version": "13.0.0-ProductionCore"}
+    return {
+        "status": "online",
+        "version": "15.0.0-PostgresCloud",
+        "persistent_db": bool(DATABASE_URL and psycopg2)
+    }
+
+@app.get("/api/auth/setup-status")
+def get_setup_status():
+    conn = get_db_connection()
+    sa_exists = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'SuperAdmin'").fetchone()[0] > 0
+    locked_row = conn.execute("SELECT value FROM system_config WHERE key = 'superadmin_locked'").fetchone()
+    is_locked = sa_exists or (locked_row is not None and locked_row["value"] == "1")
+    conn.close()
+    return {
+        "superadmin_exists": sa_exists,
+        "setup_locked": is_locked
+    }
+
+@app.post("/api/auth/setup-superadmin")
+def bootstrap_superadmin(payload: SuperAdminBootstrapRequest):
+    conn = get_db_connection()
+    sa_exists = conn.execute("SELECT COUNT(*) FROM users WHERE role = 'SuperAdmin'").fetchone()[0] > 0
+    locked_row = conn.execute("SELECT value FROM system_config WHERE key = 'superadmin_locked'").fetchone()
+
+    if sa_exists or (locked_row and locked_row["value"] == "1"):
+        conn.close()
+        raise HTTPException(
+            status_code=403,
+            detail="SECURITY LOCKED: Master Super Admin is already registered. Only one Super Admin is allowed."
+        )
+
+    full_name = payload.full_name.strip()
+    org_name = payload.organization_name.strip() or "SaaS Command Center"
+    clean_email = payload.email.strip().lower()
+    phone = payload.phone.strip()
+    raw_password = payload.password.strip()
+
+    if not full_name or not clean_email or "@" not in clean_email:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Valid Full Name and Work Email are required.")
+    if len(raw_password) < 6:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Master Password must be at least 6 characters long.")
+
+    try:
+        cur = conn.execute(
+            "INSERT INTO users (company_id, full_name, email, phone, password_hash, role, department) VALUES (0, ?, ?, ?, ?, 'SuperAdmin', ?)",
+            (full_name, clean_email, phone, hash_password(raw_password), org_name)
+        )
+        new_id = cur.lastrowid
+        conn.execute("INSERT OR REPLACE INTO system_config (key, value) VALUES ('superadmin_locked', '1')")
+        conn.execute("INSERT OR REPLACE INTO system_config (key, value) VALUES ('master_org_name', ?)", (org_name,))
+        log_audit(conn, clean_email, org_name, "Master Super Admin Created & Locked", f"Registered {full_name} ({clean_email}) and locked setup permanently.")
+        conn.commit()
+    except Exception:
+        conn.close()
+        raise HTTPException(status_code=400, detail="This email is already in use.")
+
+    conn.close()
+
+    token_data = {
+        "sub": str(new_id),
+        "company_id": 0,
+        "email": clean_email,
+        "name": full_name,
+        "role": "SuperAdmin",
+        "department": org_name,
+        "emp_code": "SA-001"
+    }
+    access_token = create_access_token(token_data)
+
+    return {
+        "message": "Master Super Admin created and permanently locked!",
+        "access_token": access_token,
+        "token_type": "bearer",
+        "user": {
+            "id": new_id,
+            "company_id": 0,
+            "company_code": "SAAS",
+            "company_name": org_name,
+            "name": full_name,
+            "email": clean_email,
+            "role": "SuperAdmin",
+            "department": org_name,
+            "emp_code": "SA-001",
+            "permissions": DEFAULT_ROLE_PERMISSIONS["SuperAdmin"]
+        }
+    }
+
+# --- Authentication & Password Recovery ---
 
 @app.post("/api/login")
 def login(payload: LoginRequest):
@@ -738,7 +896,7 @@ def login(payload: LoginRequest):
             "id": user["id"],
             "company_id": comp_id,
             "company_code": company["company_code"] if company else "SAAS",
-            "company_name": company["company_name"] if company else "ATTENDIFY Global SaaS",
+            "company_name": company["company_name"] if company else display_dept,
             "name": display_name,
             "email": user["email"],
             "role": active_role,
@@ -807,7 +965,7 @@ def forgot_password_reset(payload: ForgotPasswordRequest):
 def get_superadmin_overview(current_user: dict = Depends(get_current_user)):
     if current_user["role"] != "SuperAdmin":
         raise HTTPException(status_code=403, detail="Unauthorized")
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_ist().strftime("%Y-%m-%d")
     conn = get_db_connection()
     total_companies = conn.execute("SELECT COUNT(*) FROM companies").fetchone()[0]
     active_companies = conn.execute("SELECT COUNT(*) FROM companies WHERE status = 'Active'").fetchone()[0]
@@ -847,7 +1005,7 @@ def superadmin_list_all_employees(current_user: dict = Depends(get_current_user)
 def superadmin_list_all_attendance(date_filter: Optional[str] = Query(None), current_user: dict = Depends(get_current_user)):
     if current_user["role"] != "SuperAdmin":
         raise HTTPException(status_code=403, detail="Unauthorized")
-    target_date = date_filter or datetime.now().strftime("%Y-%m-%d")
+    target_date = date_filter or now_ist().strftime("%Y-%m-%d")
     conn = get_db_connection()
     rows = conn.execute(
         """SELECT a.*, c.company_name, c.company_code
@@ -908,7 +1066,7 @@ def onboard_new_company(payload: CompanyOnboardRequest, current_user: dict = Dep
                 json.dumps(shifts_list),
                 1 if payload.statutory_enabled else 0,
                 payload.plan_tier, payload.max_employees, payload.plan_expiry,
-                datetime.now().strftime("%Y-%m-%d")
+                now_ist().strftime("%Y-%m-%d")
             )
         )
         new_company_id = cur.lastrowid
@@ -924,23 +1082,23 @@ def onboard_new_company(payload: CompanyOnboardRequest, current_user: dict = Dep
             conn.execute("INSERT INTO departments (company_id, name) VALUES (?, ?)", (new_company_id, d))
 
         conn.execute(
-            "INSERT INTO users (company_id, full_name, email, password_hash, role, department) VALUES (?, ?, ?, ?, 'Admin', 'Management')",
-            (new_company_id, payload.admin_name.strip(), admin_email, hash_password(payload.admin_password.strip()))
+            "INSERT INTO users (company_id, full_name, email, phone, password_hash, role, department) VALUES (?, ?, ?, ?, ?, 'Admin', 'Management')",
+            (new_company_id, payload.admin_name.strip(), admin_email, payload.admin_phone.strip(), hash_password(payload.admin_password.strip()))
         )
         conn.execute(
             """INSERT INTO employees (company_id, emp_code, full_name, email, phone, department, designation, shift, role, permissions_json, monthly_salary, status, joined_date)
                VALUES (?, 'EMP-1000', ?, ?, ?, 'Management', 'Company Admin', ?, 'Admin', ?, 75000.0, 'Active', ?)""",
-            (new_company_id, payload.admin_name.strip(), admin_email, payload.admin_phone.strip(), shifts_list[0], json.dumps(DEFAULT_ROLE_PERMISSIONS["Admin"]), datetime.now().strftime("%Y-%m-%d"))
+            (new_company_id, payload.admin_name.strip(), admin_email, payload.admin_phone.strip(), shifts_list[0], json.dumps(DEFAULT_ROLE_PERMISSIONS["Admin"]), now_ist().strftime("%Y-%m-%d"))
         )
 
         conn.execute(
             "INSERT INTO notices (company_id, title, message, posted_by, posted_at) VALUES (?, ?, ?, 'Super Admin', ?)",
-            (new_company_id, f"Welcome {payload.company_name.strip()}", f"Plan: {payload.plan_tier} (Max {payload.max_employees} staff, valid till {payload.plan_expiry}).", datetime.now().strftime("%Y-%m-%d %I:%M %p"))
+            (new_company_id, f"Welcome {payload.company_name.strip()}", f"Plan: {payload.plan_tier} (Max {payload.max_employees} staff, valid till {payload.plan_expiry}).", now_ist().strftime("%Y-%m-%d %I:%M %p"))
         )
 
         log_audit(conn, current_user["email"], payload.company_name.strip(), "Onboarded Company", f"Code: {c_code}, GST: {payload.gst_number.upper()}, Shifts: {len(shifts_list)}, Admin: {admin_email}")
         conn.commit()
-    except sqlite3.IntegrityError as e:
+    except Exception as e:
         conn.close()
         raise HTTPException(status_code=400, detail=f"Company Code or Admin Email already exists ({str(e)})")
 
@@ -989,7 +1147,7 @@ def update_company_full_details(comp_id: int, payload: CompanyFullUpdateRequest,
             f"Code: {new_code}, GST: {payload.gst_number.upper()}, Shifts: {', '.join(clean_shifts)}, Status: {payload.status}"
         )
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.close()
         raise HTTPException(status_code=400, detail="Company Code already belongs to another company")
 
@@ -1044,7 +1202,7 @@ def global_broadcast_notice(payload: GlobalBroadcastRequest, current_user: dict 
         raise HTTPException(status_code=403, detail="Only Super Admin can send global broadcasts")
     conn = get_db_connection()
     companies = conn.execute("SELECT id FROM companies WHERE status = 'Active'").fetchall()
-    now_str = datetime.now().strftime("%Y-%m-%d %I:%M %p")
+    now_str = now_ist().strftime("%Y-%m-%d %I:%M %p")
     for c in companies:
         conn.execute(
             "INSERT INTO notices (company_id, title, message, posted_by, posted_at) VALUES (?, ?, ?, 'Super Admin (Global)', ?)",
@@ -1059,19 +1217,23 @@ def global_broadcast_notice(payload: GlobalBroadcastRequest, current_user: dict 
 def download_database_backup(current_user: dict = Depends(get_current_user)):
     if current_user["role"] != "SuperAdmin":
         raise HTTPException(status_code=403, detail="Only Super Admin can download master database backups")
+    if DATABASE_URL and psycopg2:
+        raise HTTPException(status_code=400, detail="Data is already safely stored on Neon Cloud PostgreSQL with automatic point-in-time recovery.")
     if not os.path.exists(DB_NAME):
         raise HTTPException(status_code=404, detail="Database file not found")
     conn = get_db_connection()
     log_audit(conn, current_user["email"], "SYSTEM MASTER", "Database Backup", "Downloaded full SQLite database snapshot")
     conn.commit()
     conn.close()
-    stamp = datetime.now().strftime("%Y%m%d_%H%M")
+    stamp = now_ist().strftime("%Y%m%d_%H%M")
     return FileResponse(path=DB_NAME, filename=f"ATTENDIFY_Master_Backup_{stamp}.db", media_type="application/octet-stream")
 
 @app.post("/api/superadmin/restore")
 async def restore_database_backup(file: UploadFile = File(...), current_user: dict = Depends(get_current_user)):
     if current_user["role"] != "SuperAdmin":
         raise HTTPException(status_code=403, detail="Only Super Admin can restore database backups")
+    if DATABASE_URL and psycopg2:
+        raise HTTPException(status_code=400, detail="Cloud PostgreSQL mode active—SQLite file restore is disabled.")
     if not file.filename.endswith(".db"):
         raise HTTPException(status_code=400, detail="Please upload a valid .db backup file")
 
@@ -1135,7 +1297,7 @@ def create_branch(payload: BranchUpsertRequest, current_user: dict = Depends(get
         )
         log_audit(conn, current_user["email"], comp["company_name"] if comp else "Company", "Added Branch Location", f"{payload.branch_name} ({payload.qr_code.upper()})")
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.close()
         raise HTTPException(status_code=400, detail="QR Code must be unique across all branches")
     conn.close()
@@ -1194,9 +1356,25 @@ def superadmin_edit_attendance(record_id: int, payload: SuperAdminAttendanceEdit
 
 @app.get("/api/dashboard/summary")
 def get_dashboard_summary(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_ist().strftime("%Y-%m-%d")
     conn = get_db_connection()
     cid = resolve_company_id(conn, current_user, company_id)
+
+    if cid == 0:
+        conn.close()
+        return {
+            "company": None,
+            "viewer_role": current_user["role"],
+            "latest_name": current_user["name"],
+            "latest_department": current_user["department"],
+            "latest_permissions": DEFAULT_ROLE_PERMISSIONS["SuperAdmin"],
+            "company_status": "NO COMPANY ONBOARDED YET",
+            "is_company_off": False,
+            "metrics": {"total_employees": 0, "present_today": 0, "absent_today": 0, "on_leave": 0},
+            "leave_balances": {"cl": 6, "sl": 6, "el": 12},
+            "notices": [],
+            "recent_activity": []
+        }
 
     company = conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone()
     total_emp = conn.execute("SELECT COUNT(*) FROM employees WHERE company_id = ?", (cid,)).fetchone()[0]
@@ -1260,9 +1438,12 @@ def post_notice(payload: NoticeCreate, company_id: Optional[int] = Query(None), 
     conn = get_db_connection()
     require_permission(conn, current_user, "manage_alerts", "Permission denied")
     cid = resolve_company_id(conn, current_user, company_id)
+    if cid == 0:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Onboard a company first")
     conn.execute(
         "INSERT INTO notices (company_id, title, message, posted_by, posted_at) VALUES (?, ?, ?, ?, ?)",
-        (cid, payload.title.strip(), payload.message.strip(), current_user["name"], datetime.now().strftime("%Y-%m-%d %I:%M %p"))
+        (cid, payload.title.strip(), payload.message.strip(), current_user["name"], now_ist().strftime("%Y-%m-%d %I:%M %p"))
     )
     conn.commit()
     conn.close()
@@ -1347,7 +1528,7 @@ def create_department(payload: DepartmentCreate, company_id: Optional[int] = Que
     try:
         conn.execute("INSERT INTO departments (company_id, name) VALUES (?, ?)", (cid, dept_name))
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.close()
         raise HTTPException(status_code=400, detail="Department already exists in this company")
     conn.close()
@@ -1382,6 +1563,9 @@ def add_employee(emp: EmployeeCreate, company_id: Optional[int] = Query(None), c
 
     conn = get_db_connection()
     cid = resolve_company_id(conn, current_user, company_id)
+    if cid == 0:
+        conn.close()
+        raise HTTPException(status_code=400, detail="Please onboard a company first.")
 
     comp = conn.execute("SELECT company_name, plan_tier, max_employees, plan_expiry FROM companies WHERE id = ?", (cid,)).fetchone()
     if comp and is_plan_expired(comp["plan_expiry"]) and current_user["role"] != "SuperAdmin":
@@ -1413,15 +1597,15 @@ def add_employee(emp: EmployeeCreate, company_id: Optional[int] = Query(None), c
             (
                 cid, clean_code, clean_name, clean_email,
                 (emp.phone or "").strip(), clean_dept, emp.designation.strip(),
-                emp.shift, emp.role, json.dumps(resolved_perms), emp.monthly_salary, datetime.now().strftime("%Y-%m-%d")
+                emp.shift, emp.role, json.dumps(resolved_perms), emp.monthly_salary, now_ist().strftime("%Y-%m-%d")
             )
         )
         conn.execute(
-            "INSERT INTO users (company_id, full_name, email, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?)",
-            (cid, clean_name, clean_email, hash_password(raw_password), emp.role, clean_dept)
+            "INSERT INTO users (company_id, full_name, email, phone, password_hash, role, department) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (cid, clean_name, clean_email, (emp.phone or "").strip(), hash_password(raw_password), emp.role, clean_dept)
         )
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.close()
         raise HTTPException(status_code=400, detail="Employee ID already exists in this company")
     conn.close()
@@ -1460,14 +1644,14 @@ def update_employee(emp_id: int, emp: EmployeeUpdate, company_id: Optional[int] 
             )
         )
         conn.execute(
-            "UPDATE users SET full_name = ?, email = ?, department = ?, role = ? WHERE email = ? AND company_id = ?",
-            (clean_name, clean_email, clean_dept, new_role, existing["email"], cid)
+            "UPDATE users SET full_name = ?, email = ?, phone = ?, department = ?, role = ? WHERE email = ? AND company_id = ?",
+            (clean_name, clean_email, (emp.phone or "").strip(), clean_dept, new_role, existing["email"], cid)
         )
         if current_user["role"] == "SuperAdmin":
             comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (cid,)).fetchone()
             log_audit(conn, current_user["email"], comp["company_name"] if comp else "Company", "Employee Modified", f"Updated {clean_name} ({clean_code}) — Shift: {emp.shift}, Salary: ₹{emp.monthly_salary}")
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.close()
         raise HTTPException(status_code=400, detail="Employee Code or Email already exists")
     conn.close()
@@ -1539,7 +1723,7 @@ def add_company_off(payload: CompanyOffCreate, company_id: Optional[int] = Query
             (cid, payload.off_date, payload.title.strip(), current_user["name"])
         )
         conn.commit()
-    except sqlite3.IntegrityError:
+    except Exception:
         conn.close()
         raise HTTPException(status_code=400, detail="Date already marked as Company Off")
     conn.close()
@@ -1577,7 +1761,7 @@ def delete_company_off(off_id: int, company_id: Optional[int] = Query(None), cur
     conn.close()
     return {"message": "Company Off removed"}
 
-# --- Attendance Engine ---
+# --- Attendance Engine (IST Timezone) ---
 
 @app.get("/api/attendance/qr-token")
 def get_qr_token(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1594,7 +1778,7 @@ def get_qr_token(company_id: Optional[int] = Query(None), current_user: dict = D
 
 @app.get("/api/attendance/today")
 def get_today_attendance(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_ist().strftime("%Y-%m-%d")
     conn = get_db_connection()
     cid = resolve_company_id(conn, current_user, company_id)
     perms = get_live_user_permissions(conn, current_user)
@@ -1608,7 +1792,7 @@ def get_today_attendance(company_id: Optional[int] = Query(None), current_user: 
     return [dict(row) for row in rows]
 
 def _record_checkin(conn, cid: int, emp_code: str, method: str, status: Optional[str] = None, branch_name: str = "Head Office", selfie_data: Optional[str] = None):
-    now_dt = datetime.now()
+    now_dt = now_ist()
     today_str = now_dt.strftime("%Y-%m-%d")
     now_time = now_dt.strftime("%I:%M %p")
 
@@ -1691,7 +1875,7 @@ def mark_qr_attendance(payload: QRAttendanceRequest, company_id: Optional[int] =
 
 @app.post("/api/attendance/checkout/{record_id}")
 def mark_checkout(record_id: int, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
-    out_time = datetime.now().strftime("%I:%M %p")
+    out_time = now_ist().strftime("%I:%M %p")
     conn = get_db_connection()
     cid = resolve_company_id(conn, current_user, company_id)
     record = conn.execute("SELECT * FROM attendance WHERE id = ? AND company_id = ?", (record_id, cid)).fetchone()
@@ -1747,7 +1931,7 @@ def add_advance(payload: AdvanceCreate, company_id: Optional[int] = Query(None),
         raise HTTPException(status_code=404, detail="Employee not found in your company")
     conn.execute(
         "INSERT INTO advances (company_id, emp_code, full_name, month, amount, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        (cid, emp["emp_code"], emp["full_name"], payload.month, payload.amount, payload.note.strip(), datetime.now().strftime("%Y-%m-%d"))
+        (cid, emp["emp_code"], emp["full_name"], payload.month, payload.amount, payload.note.strip(), now_ist().strftime("%Y-%m-%d"))
     )
     conn.commit()
     conn.close()
@@ -1765,7 +1949,7 @@ def delete_advance(adv_id: int, company_id: Optional[int] = Query(None), current
 
 @app.get("/api/payroll/summary")
 def get_payroll_summary(month: Optional[str] = None, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
-    target_month = month or datetime.now().strftime("%Y-%m")
+    target_month = month or now_ist().strftime("%Y-%m")
     year, mon = map(int, target_month.split("-"))
     total_days_in_month = calendar.monthrange(year, mon)[1]
 
@@ -1879,7 +2063,7 @@ def get_attendance_register(month: Optional[str] = None, company_id: Optional[in
     conn = get_db_connection()
     require_permission(conn, current_user, "view_all_reports", "Unauthorized")
     cid = resolve_company_id(conn, current_user, company_id)
-    target_month = month or datetime.now().strftime("%Y-%m")
+    target_month = month or now_ist().strftime("%Y-%m")
     rows = conn.execute(
         """SELECT a.*, e.designation, e.shift
            FROM attendance a
@@ -1915,7 +2099,7 @@ def apply_leave(payload: LeaveCreate, company_id: Optional[int] = Query(None), c
             cid, emp["full_name"] if emp else current_user["name"], current_user["email"],
             emp["department"] if emp else current_user["department"],
             payload.leave_type, payload.start_date, payload.end_date,
-            payload.reason.strip(), datetime.now().strftime("%Y-%m-%d %I:%M %p")
+            payload.reason.strip(), now_ist().strftime("%Y-%m-%d %I:%M %p")
         )
     )
     conn.commit()
@@ -1965,7 +2149,7 @@ def generate_daily_summary(company_id: Optional[int] = Query(None), current_user
     require_permission(conn, current_user, "manage_alerts", "Unauthorized")
     cid = resolve_company_id(conn, current_user, company_id)
     company = conn.execute("SELECT company_name FROM companies WHERE id = ?", (cid,)).fetchone()
-    today_str = datetime.now().strftime("%Y-%m-%d")
+    today_str = now_ist().strftime("%Y-%m-%d")
     total_emp = conn.execute("SELECT COUNT(*) FROM employees WHERE company_id = ?", (cid,)).fetchone()[0]
     att_rows = conn.execute("SELECT * FROM attendance WHERE company_id = ? AND date = ?", (cid, today_str)).fetchall()
     present_codes = {r["emp_code"] for r in att_rows}
