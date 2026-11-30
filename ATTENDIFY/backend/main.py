@@ -18,13 +18,13 @@ import shutil
 from datetime import datetime, timedelta, timezone
 
 try:
-    import psycopg2 # type: ignore
-    from psycopg2.extras import RealDictCursor # type: ignore
+    import psycopg2  # type: ignore
+    from psycopg2.extras import RealDictCursor  # type: ignore
 except ImportError:
     psycopg2 = None
     RealDictCursor = None
 
-app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="15.0.0-PostgresCloud")
+app = FastAPI(title="ATTENDIFY Multi-Company SaaS API", version="16.0.0-EmergencyGeoLock")
 
 ALLOWED_ORIGINS = os.getenv(
     "ALLOWED_ORIGINS",
@@ -43,6 +43,7 @@ DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
 DB_NAME = os.getenv("ATTENDIFY_DB_PATH", "attendify.db")
 SECRET_KEY = os.getenv("ATTENDIFY_SECRET_KEY", "attendify-super-secret-dev-key-change-in-prod")
 GRACE_MINUTES = 15
+STRICT_GEO_RADIUS_METERS = 50
 IST = timezone(timedelta(hours=5, minutes=30))
 security = HTTPBearer()
 
@@ -393,7 +394,7 @@ class CompanyOnboardRequest(BaseModel):
     branch_name: str = "Head Office"
     office_lat: float = 28.6139
     office_lng: float = 77.2090
-    radius_meters: int = 200
+    radius_meters: int = 50
 
 class CompanyFullUpdateRequest(BaseModel):
     company_name: str
@@ -429,10 +430,13 @@ class BranchUpsertRequest(BaseModel):
     branch_code: str
     address: str
     qr_code: str
-    geo_enabled: bool = False
+    geo_enabled: bool = True
     office_lat: float = 28.6139
     office_lng: float = 77.2090
-    radius_meters: int = 150
+    radius_meters: int = 50
+
+class EmergencyUnlockGeoRequest(BaseModel):
+    reason: Optional[str] = "Emergency Office Location Remap"
 
 class SuperAdminAttendanceEditRequest(BaseModel):
     check_in: str
@@ -481,10 +485,10 @@ class QRAttendanceRequest(BaseModel):
     selfie_data: Optional[str] = None
 
 class GeoSettingsUpdate(BaseModel):
-    enabled: bool
+    enabled: bool = True
     office_lat: float
     office_lng: float
-    radius_meters: int = 150
+    radius_meters: int = 50
 
 class PayrollSettingsUpdate(BaseModel):
     statutory_enabled: bool
@@ -598,9 +602,11 @@ def init_db():
             address TEXT NOT NULL,
             qr_code TEXT UNIQUE NOT NULL,
             geo_enabled INTEGER DEFAULT 0,
+            geo_locked INTEGER DEFAULT 0,
+            remap_reason TEXT DEFAULT '',
             office_lat REAL DEFAULT 28.6139,
             office_lng REAL DEFAULT 77.2090,
-            radius_meters INTEGER DEFAULT 150
+            radius_meters INTEGER DEFAULT 50
         )
     """)
 
@@ -737,6 +743,18 @@ def init_db():
         )
     """)
 
+    # Safe column migrations for existing PostgreSQL or SQLite tables
+    if not conn.is_pg:
+        b_cols = [c[1] for c in cursor.execute("PRAGMA table_info(branches)").fetchall()]
+        if b_cols:
+            if "geo_locked" not in b_cols:
+                cursor.execute("ALTER TABLE branches ADD COLUMN geo_locked INTEGER DEFAULT 0")
+            if "remap_reason" not in b_cols:
+                cursor.execute("ALTER TABLE branches ADD COLUMN remap_reason TEXT DEFAULT ''")
+    else:
+        cursor.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS geo_locked INTEGER DEFAULT 0")
+        cursor.execute("ALTER TABLE branches ADD COLUMN IF NOT EXISTS remap_reason TEXT DEFAULT ''")
+
     sa_count = cursor.execute("SELECT COUNT(*) FROM users WHERE role = 'SuperAdmin'").fetchone()[0]
     if sa_count > 0:
         cursor.execute("INSERT OR IGNORE INTO system_config (key, value) VALUES ('superadmin_locked', '1')")
@@ -760,7 +778,7 @@ def root_status():
 def health_check():
     return {
         "status": "online",
-        "version": "15.0.0-PostgresCloud",
+        "version": "16.0.0-EmergencyGeoLock",
         "persistent_db": bool(DATABASE_URL and psycopg2)
     }
 
@@ -1035,6 +1053,8 @@ def list_all_companies(current_user: dict = Depends(get_current_user)):
         admin_user = conn.execute("SELECT full_name, email FROM users WHERE company_id = ? AND role = 'Admin' LIMIT 1", (r["id"],)).fetchone()
         item["admin_name"] = admin_user["full_name"] if admin_user else "Not Assigned"
         item["admin_email"] = admin_user["email"] if admin_user else "-"
+        primary_branch = conn.execute("SELECT id, branch_name, geo_locked, office_lat, office_lng, radius_meters FROM branches WHERE company_id = ? ORDER BY id ASC LIMIT 1", (r["id"],)).fetchone()
+        item["primary_branch"] = dict(primary_branch) if primary_branch else None
         result.append(item)
     conn.close()
     return result
@@ -1073,9 +1093,9 @@ def onboard_new_company(payload: CompanyOnboardRequest, current_user: dict = Dep
 
         qr_val = f"ATTENDIFY-{c_code}-GATE-01"
         conn.execute(
-            """INSERT INTO branches (company_id, branch_code, branch_name, address, qr_code, geo_enabled, office_lat, office_lng, radius_meters)
-               VALUES (?, 'BR-01', ?, ?, ?, 0, ?, ?, ?)""",
-            (new_company_id, payload.branch_name.strip(), payload.address.strip(), qr_val, payload.office_lat, payload.office_lng, payload.radius_meters)
+            """INSERT INTO branches (company_id, branch_code, branch_name, address, qr_code, geo_enabled, geo_locked, remap_reason, office_lat, office_lng, radius_meters)
+               VALUES (?, 'BR-01', ?, ?, ?, 0, 0, 'Initial Setup Pending', ?, ?, 50)""",
+            (new_company_id, payload.branch_name.strip(), payload.address.strip(), qr_val, payload.office_lat, payload.office_lng)
         )
 
         for d in ["Management", "Human Resources", "Operations", "Accounts"]:
@@ -1218,7 +1238,7 @@ def download_database_backup(current_user: dict = Depends(get_current_user)):
     if current_user["role"] != "SuperAdmin":
         raise HTTPException(status_code=403, detail="Only Super Admin can download master database backups")
     if DATABASE_URL and psycopg2:
-        raise HTTPException(status_code=400, detail="Data is already safely stored on Neon Cloud PostgreSQL with automatic point-in-time recovery.")
+        raise HTTPException(status_code=400, detail="Data is already safely stored on Neon Cloud PostgreSQL.")
     if not os.path.exists(DB_NAME):
         raise HTTPException(status_code=404, detail="Database file not found")
     conn = get_db_connection()
@@ -1287,12 +1307,12 @@ def create_branch(payload: BranchUpsertRequest, current_user: dict = Depends(get
     comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (payload.company_id,)).fetchone()
     try:
         conn.execute(
-            """INSERT INTO branches (company_id, branch_code, branch_name, address, qr_code, geo_enabled, office_lat, office_lng, radius_meters)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO branches (company_id, branch_code, branch_name, address, qr_code, geo_enabled, geo_locked, remap_reason, office_lat, office_lng, radius_meters)
+               VALUES (?, ?, ?, ?, ?, 0, 0, 'Initial Setup Pending', ?, ?, 50)""",
             (
                 payload.company_id, payload.branch_code.strip().upper(), payload.branch_name.strip(),
                 payload.address.strip(), payload.qr_code.strip().upper(),
-                1 if payload.geo_enabled else 0, payload.office_lat, payload.office_lng, payload.radius_meters
+                payload.office_lat, payload.office_lng
             )
         )
         log_audit(conn, current_user["email"], comp["company_name"] if comp else "Company", "Added Branch Location", f"{payload.branch_name} ({payload.qr_code.upper()})")
@@ -1311,18 +1331,61 @@ def update_branch(branch_id: int, payload: BranchUpsertRequest, current_user: di
     comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (payload.company_id,)).fetchone()
     conn.execute(
         """UPDATE branches
-           SET branch_code = ?, branch_name = ?, address = ?, qr_code = ?, geo_enabled = ?, office_lat = ?, office_lng = ?, radius_meters = ?
+           SET branch_code = ?, branch_name = ?, address = ?, qr_code = ?, geo_enabled = 1, geo_locked = 1, office_lat = ?, office_lng = ?, radius_meters = 50
            WHERE id = ?""",
         (
             payload.branch_code.strip().upper(), payload.branch_name.strip(), payload.address.strip(),
-            payload.qr_code.strip().upper(), 1 if payload.geo_enabled else 0,
-            payload.office_lat, payload.office_lng, payload.radius_meters, branch_id
+            payload.qr_code.strip().upper(),
+            payload.office_lat, payload.office_lng, branch_id
         )
     )
-    log_audit(conn, current_user["email"], comp["company_name"] if comp else "Company", "Edited Branch Location", f"Updated {payload.branch_name} ({payload.office_lat}, {payload.office_lng})")
+    log_audit(conn, current_user["email"], comp["company_name"] if comp else "Company", "Edited & Locked Branch GPS", f"Updated {payload.branch_name} ({payload.office_lat}, {payload.office_lng}) - 50m")
     conn.commit()
     conn.close()
-    return {"message": f"Location '{payload.branch_name}' updated"}
+    return {"message": f"Location '{payload.branch_name}' updated and locked at 50m"}
+
+@app.post("/api/superadmin/branches/{branch_id}/unlock-geo")
+def superadmin_emergency_unlock_geo(
+    branch_id: int,
+    payload: Optional[EmergencyUnlockGeoRequest] = None,
+    current_user: dict = Depends(get_current_user)
+):
+    if current_user["role"] != "SuperAdmin":
+        raise HTTPException(status_code=403, detail="SECURITY VIOLATION: Only Super Admin can trigger Emergency GPS Unlock.")
+
+    conn = get_db_connection()
+    branch = conn.execute("SELECT * FROM branches WHERE id = ?", (branch_id,)).fetchone()
+    if not branch:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Branch not found")
+
+    comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (branch["company_id"],)).fetchone()
+    reason_text = (payload.reason.strip() if payload and payload.reason else "") or "Emergency Office Relocation Remap"
+
+    # geo_locked = 2 means Emergency One-Time Remap Active (will auto re-lock to 1 immediately after Admin remaps)
+    conn.execute(
+        "UPDATE branches SET geo_locked = 2, remap_reason = ? WHERE id = ?",
+        (reason_text, branch_id)
+    )
+    conn.execute(
+        "INSERT INTO notices (company_id, title, message, posted_by, posted_at) VALUES (?, ?, ?, 'Super Admin (Emergency Security)', ?)",
+        (
+            branch["company_id"],
+            f"EMERGENCY GPS REMAP UNLOCKED: {branch['branch_name']}",
+            f"Super Admin unlocked office coordinates for one-time remapping ({reason_text}). Company Admin must capture live location inside the new office to re-lock 50m QR security.",
+            now_ist().strftime("%Y-%m-%d %I:%M %p")
+        )
+    )
+    log_audit(
+        conn, current_user["email"], comp["company_name"] if comp else "Company",
+        "EMERGENCY GPS UNLOCK",
+        f"Unlocked {branch['branch_name']} (ID {branch_id}) for one-time Admin remap. Reason: {reason_text}"
+    )
+    conn.commit()
+    conn.close()
+    return {
+        "message": f"EMERGENCY UNLOCK ACTIVE for {branch['branch_name']}! Company Admin can now remap live office GPS once—it will auto-lock immediately after saving."
+    }
 
 @app.put("/api/superadmin/attendance/{record_id}")
 def superadmin_edit_attendance(record_id: int, payload: SuperAdminAttendanceEditRequest, current_user: dict = Depends(get_current_user)):
@@ -1459,7 +1522,7 @@ def delete_notice(notice_id: int, company_id: Optional[int] = Query(None), curre
     conn.close()
     return {"message": "Notice removed"}
 
-# --- Geo-Fencing & Payroll Settings ---
+# --- Strict One-Time & Emergency Remap Geo-Fencing (50m) ---
 
 @app.get("/api/settings/geofence")
 def get_geofence(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1468,28 +1531,74 @@ def get_geofence(company_id: Optional[int] = Query(None), current_user: dict = D
     branch = conn.execute("SELECT * FROM branches WHERE company_id = ? ORDER BY id ASC LIMIT 1", (cid,)).fetchone()
     conn.close()
     if not branch:
-        return {"enabled": 0, "office_lat": 28.6139, "office_lng": 77.2090, "radius_meters": 150}
+        return {
+            "enabled": 0,
+            "geo_locked": 0,
+            "remap_reason": "",
+            "office_lat": 28.6139,
+            "office_lng": 77.2090,
+            "radius_meters": STRICT_GEO_RADIUS_METERS
+        }
     return {
         "branch_id": branch["id"],
         "branch_name": branch["branch_name"],
-        "enabled": branch["geo_enabled"],
+        "enabled": int(branch["geo_enabled"] or 0),
+        "geo_locked": int(branch.get("geo_locked") or 0),
+        "remap_reason": branch.get("remap_reason") or "",
         "office_lat": branch["office_lat"],
         "office_lng": branch["office_lng"],
-        "radius_meters": branch["radius_meters"]
+        "radius_meters": STRICT_GEO_RADIUS_METERS
     }
 
 @app.put("/api/settings/geofence")
 def update_geofence(payload: GeoSettingsUpdate, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
     conn = get_db_connection()
-    require_permission(conn, current_user, "manage_payroll", "Permission denied")
+    if current_user["role"] not in ["SuperAdmin", "Admin"]:
+        conn.close()
+        raise HTTPException(status_code=403, detail="Only Company Admin or Super Admin can lock office GPS location")
+
     cid = resolve_company_id(conn, current_user, company_id)
+    branch = conn.execute("SELECT * FROM branches WHERE company_id = ? ORDER BY id ASC LIMIT 1", (cid,)).fetchone()
+    if not branch:
+        conn.close()
+        raise HTTPException(status_code=404, detail="Company branch not found")
+
+    lock_state = int(branch.get("geo_locked") or 0)
+    # lock_state == 1 -> Permanently Locked (only SuperAdmin can change or trigger Emergency Unlock -> 2)
+    # lock_state == 0 -> First-time setup unlocked
+    # lock_state == 2 -> Emergency Remap unlocked by SuperAdmin (one-time remap allowed, auto re-locks to 1)
+    if lock_state == 1 and current_user["role"] != "SuperAdmin":
+        conn.close()
+        raise HTTPException(
+            status_code=403,
+            detail="PERMANENTLY LOCKED: Office GPS coordinates are locked. Ask Super Admin to trigger Emergency GPS Unlock for remapping."
+        )
+
+    was_emergency_remap = (lock_state == 2)
     conn.execute(
-        "UPDATE branches SET geo_enabled = ?, office_lat = ?, office_lng = ?, radius_meters = ? WHERE company_id = ?",
-        (1 if payload.enabled else 0, payload.office_lat, payload.office_lng, payload.radius_meters, cid)
+        """UPDATE branches
+           SET geo_enabled = 1, geo_locked = 1, remap_reason = '', office_lat = ?, office_lng = ?, radius_meters = ?
+           WHERE id = ?""",
+        (payload.office_lat, payload.office_lng, STRICT_GEO_RADIUS_METERS, branch["id"])
+    )
+    comp = conn.execute("SELECT company_name FROM companies WHERE id = ?", (cid,)).fetchone()
+    action_label = "Emergency GPS Remapped & Re-Locked" if was_emergency_remap else "Office GPS Captured & Locked"
+    log_audit(
+        conn, current_user["email"], comp["company_name"] if comp else "Company",
+        action_label,
+        f"Locked {branch['branch_name']} at ({payload.office_lat}, {payload.office_lng}) with strict {STRICT_GEO_RADIUS_METERS}m QR radius"
     )
     conn.commit()
     conn.close()
-    return {"message": "Branch GPS Geo-Fencing settings saved"}
+    return {
+        "message": (
+            f"Emergency Remap Complete! New office location ({payload.office_lat}, {payload.office_lng}) is now PERMANENTLY RE-LOCKED with a strict 50m QR geofence."
+            if was_emergency_remap
+            else f"Office Live Location ({payload.office_lat}, {payload.office_lng}) PERMANENTLY LOCKED! QR attendance now works strictly within 50m."
+        ),
+        "geo_locked": 1,
+        "radius_meters": STRICT_GEO_RADIUS_METERS
+    }
 
 @app.get("/api/settings/payroll")
 def get_payroll_settings(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1761,7 +1870,7 @@ def delete_company_off(off_id: int, company_id: Optional[int] = Query(None), cur
     conn.close()
     return {"message": "Company Off removed"}
 
-# --- Attendance Engine (IST Timezone) ---
+# --- Attendance Engine (IST Timezone + Strict 50m Anti-Proxy QR) ---
 
 @app.get("/api/attendance/qr-token")
 def get_qr_token(company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -1773,6 +1882,8 @@ def get_qr_token(company_id: Optional[int] = Query(None), current_user: dict = D
     return {
         "type": primary["branch_name"] if primary else "Office Gate QR",
         "qr_code": primary["qr_code"] if primary else f"ATTENDIFY-CO{cid}-GATE-01",
+        "geo_locked": int(primary.get("geo_locked") or 0) if primary else 0,
+        "radius_meters": STRICT_GEO_RADIUS_METERS,
         "branches": [dict(b) for b in branches]
     }
 
@@ -1859,18 +1970,38 @@ def mark_qr_attendance(payload: QRAttendanceRequest, company_id: Optional[int] =
         conn.close()
         raise HTTPException(status_code=400, detail="Invalid QR Pass for this company/branch!")
 
-    active_branch = branch or conn.execute("SELECT * FROM branches WHERE company_id = ? LIMIT 1", (cid,)).fetchone()
-    if active_branch and active_branch["geo_enabled"] == 1:
+    active_branch = branch or conn.execute("SELECT * FROM branches WHERE company_id = ? ORDER BY id ASC LIMIT 1", (cid,)).fetchone()
+    if active_branch:
+        lock_state = int(active_branch.get("geo_locked") or 0)
+        is_geo_configured = (active_branch["geo_enabled"] == 1) and (lock_state in [1, 2])
+        if not is_geo_configured:
+            conn.close()
+            raise HTTPException(
+                status_code=403,
+                detail="OFFICE GPS NOT LOCKED: Ask your Company Admin to capture & lock live office GPS location first."
+            )
+        if lock_state == 2:
+            conn.close()
+            raise HTTPException(
+                status_code=403,
+                detail="EMERGENCY REMAP PENDING: Super Admin unlocked office GPS for relocation. QR attendance is paused until Admin locks the new office location."
+            )
         if payload.lat is None or payload.lng is None:
             conn.close()
-            raise HTTPException(status_code=400, detail=f"GPS Lock active for {active_branch['branch_name']}. Enable Location.")
+            raise HTTPException(
+                status_code=400,
+                detail=f"GPS REQUIRED: Turn ON Location to verify you are within {STRICT_GEO_RADIUS_METERS}m of {active_branch['branch_name']}."
+            )
         dist = haversine_meters(active_branch["office_lat"], active_branch["office_lng"], payload.lat, payload.lng)
-        if dist > active_branch["radius_meters"]:
+        if dist > STRICT_GEO_RADIUS_METERS:
             conn.close()
-            raise HTTPException(status_code=403, detail=f"Outside {active_branch['branch_name']} Geo-Fence ({int(dist)}m away).")
+            raise HTTPException(
+                status_code=403,
+                detail=f"ANTI-PROXY BLOCKED: You are {int(dist)}m away from {active_branch['branch_name']}. QR check-in is strictly allowed only within {STRICT_GEO_RADIUS_METERS}m!"
+            )
 
     b_name = active_branch["branch_name"] if active_branch else "Head Office"
-    label = "Camera QR + Selfie" if payload.selfie_data else ("Branch QR" if branch else "ID Card QR")
+    label = "Camera QR + Selfie (50m)" if payload.selfie_data else ("Branch QR (50m)" if branch else "ID Card QR (50m)")
     return _record_checkin(conn, cid, emp_code, label, None, b_name, payload.selfie_data)
 
 @app.post("/api/attendance/checkout/{record_id}")
@@ -1906,7 +2037,7 @@ def mark_checkout(record_id: int, company_id: Optional[int] = Query(None), curre
     conn.close()
     return {"message": f"Goodbye {record['full_name']}, Checked out at {out_time} | Regular: {reg_hrs}h, OT: {ot_hrs}h"}
 
-# --- Advances, Payroll, Reports, Leaves & Alerts ---
+# --- Advances, Payroll, Reports, Leaves, Alerts & Monthly Analytics ---
 
 @app.get("/api/advances")
 def list_advances(month: Optional[str] = None, company_id: Optional[int] = Query(None), current_user: dict = Depends(get_current_user)):
@@ -2165,3 +2296,145 @@ def generate_daily_summary(company_id: Optional[int] = Query(None), current_user
     )
     conn.close()
     return {"date": today_str, "summary_text": summary_text}
+
+@app.get("/api/analytics/monthly-report")
+def get_monthly_analytics_report(
+    month: Optional[str] = None,
+    company_id: Optional[int] = Query(None),
+    current_user: dict = Depends(get_current_user)
+):
+    target_month = month or now_ist().strftime("%Y-%m")
+    year, mon = map(int, target_month.split("-"))
+    total_days_in_month = calendar.monthrange(year, mon)[1]
+
+    conn = get_db_connection()
+    cid = resolve_company_id(conn, current_user, company_id)
+    if cid == 0:
+        conn.close()
+        return {"month": target_month, "company": None, "summary": {}, "daily_chart": [], "department_chart": [], "employee_matrix": []}
+
+    perms = get_live_user_permissions(conn, current_user)
+    is_manager_or_admin = (
+        current_user["role"] in ["SuperAdmin", "Admin"]
+        or perms.get("view_all_reports")
+        or perms.get("manage_payroll")
+    )
+
+    company = conn.execute("SELECT * FROM companies WHERE id = ?", (cid,)).fetchone()
+    offs = conn.execute("SELECT * FROM company_offs WHERE company_id = ? AND off_date LIKE ?", (cid, f"{target_month}-%")).fetchall()
+    off_dates_set = {o["off_date"] for o in offs}
+    working_days_count = max(total_days_in_month - len(off_dates_set), 1)
+
+    if is_manager_or_admin:
+        employees = conn.execute("SELECT * FROM employees WHERE company_id = ? ORDER BY id ASC", (cid,)).fetchall()
+        att_rows = conn.execute(
+            "SELECT * FROM attendance WHERE company_id = ? AND date LIKE ? ORDER BY date ASC",
+            (cid, f"{target_month}-%")
+        ).fetchall()
+    else:
+        employees = conn.execute("SELECT * FROM employees WHERE company_id = ? AND email = ?", (cid, current_user["email"])).fetchall()
+        emp_code = employees[0]["emp_code"] if employees else ""
+        att_rows = conn.execute(
+            "SELECT * FROM attendance WHERE company_id = ? AND emp_code = ? AND date LIKE ? ORDER BY date ASC",
+            (cid, emp_code, f"{target_month}-%")
+        ).fetchall()
+
+    daily_map: Dict[str, dict] = {}
+    for d in range(1, total_days_in_month + 1):
+        d_str = f"{target_month}-{d:02d}"
+        daily_map[d_str] = {
+            "date": d_str,
+            "day": f"{d:02d}",
+            "present": 0,
+            "late": 0,
+            "half_day": 0,
+            "is_off": d_str in off_dates_set
+        }
+
+    for r in att_rows:
+        d_str = r["date"]
+        if d_str in daily_map:
+            if r["status"] == "Late":
+                daily_map[d_str]["late"] += 1
+                daily_map[d_str]["present"] += 1
+            elif r["status"] == "Half-Day":
+                daily_map[d_str]["half_day"] += 1
+                daily_map[d_str]["present"] += 1
+            else:
+                daily_map[d_str]["present"] += 1
+
+    dept_stats: Dict[str, dict] = {}
+    for emp in employees:
+        dept = emp["department"] or "General"
+        if dept not in dept_stats:
+            dept_stats[dept] = {"department": dept, "headcount": 0, "present_days": 0, "late_days": 0, "ot_hours": 0.0}
+        dept_stats[dept]["headcount"] += 1
+
+    employee_matrix = []
+    total_present_logs = 0
+    total_late_logs = 0
+    total_regular_hrs = 0.0
+    total_ot_hrs = 0.0
+
+    for emp in employees:
+        emp_atts = [r for r in att_rows if r["emp_code"] == emp["emp_code"] and r["date"] not in off_dates_set]
+        p_days = len(emp_atts)
+        l_days = sum(1 for r in emp_atts if r["status"] == "Late")
+        hd_days = sum(1 for r in emp_atts if r["status"] == "Half-Day")
+        reg_h = round(sum(float(r["worked_hours"] or 0.0) for r in emp_atts), 2)
+        ot_h = round(sum(float(r["overtime_hours"] or 0.0) for r in emp_atts), 2)
+        absent_days = max(working_days_count - p_days, 0)
+        attendance_pct = round((p_days / working_days_count) * 100, 1) if working_days_count > 0 else 0.0
+
+        total_present_logs += p_days
+        total_late_logs += l_days
+        total_regular_hrs += reg_h
+        total_ot_hrs += ot_h
+
+        dept = emp["department"] or "General"
+        if dept in dept_stats:
+            dept_stats[dept]["present_days"] += p_days
+            dept_stats[dept]["late_days"] += l_days
+            dept_stats[dept]["ot_hours"] = round(dept_stats[dept]["ot_hours"] + ot_h, 2)
+
+        employee_matrix.append({
+            "emp_id": emp["id"],
+            "emp_code": emp["emp_code"],
+            "full_name": emp["full_name"],
+            "department": dept,
+            "designation": emp["designation"],
+            "shift": emp["shift"],
+            "working_days": working_days_count,
+            "present_days": p_days,
+            "absent_days": absent_days,
+            "late_days": l_days,
+            "half_days": hd_days,
+            "regular_hours": reg_h,
+            "overtime_hours": ot_h,
+            "attendance_pct": attendance_pct
+        })
+
+    conn.close()
+
+    total_possible_mandays = max(len(employees) * working_days_count, 1)
+    overall_attendance_rate = round((total_present_logs / total_possible_mandays) * 100, 1)
+
+    return {
+        "month": target_month,
+        "company": serialize_company(company) if company else None,
+        "is_company_wide": is_manager_or_admin,
+        "summary": {
+            "total_staff": len(employees),
+            "working_days": working_days_count,
+            "company_offs": len(off_dates_set),
+            "total_present_logs": total_present_logs,
+            "total_late_logs": total_late_logs,
+            "total_regular_hours": round(total_regular_hrs, 2),
+            "total_overtime_hours": round(total_ot_hrs, 2),
+            "overall_attendance_rate": overall_attendance_rate
+        },
+        "daily_chart": list(daily_map.values()),
+        "department_chart": list(dept_stats.values()),
+        "employee_matrix": employee_matrix,
+        "personal_logs": [dict(r) for r in att_rows] if not is_manager_or_admin else []
+    }

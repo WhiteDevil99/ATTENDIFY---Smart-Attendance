@@ -29,6 +29,7 @@ import Reports from './components/Reports';
 import AlertsCenter from './components/AlertsCenter';
 import SuperAdminHub from './components/SuperAdminHub';
 import MonthlyAnalytics from './components/MonthlyAnalytics';
+import OfficeLocationLock from './components/OfficeLocationLock';
 import './App.css';
 
 const API_BASE = (import.meta.env.VITE_API_URL || 'https://attendify-smart-attendance.onrender.com').replace(/\/$/, '');
@@ -214,7 +215,7 @@ function App() {
   const pageTitles = {
     superadmin: {
       title: 'Super Admin SaaS Command Center',
-      sub: 'Onboard companies with GST details, provision Company Admins, manage branches & override attendance'
+      sub: 'Onboard companies with GST details, trigger Emergency GPS Remap Unlock, manage branches & override attendance'
     },
     dashboard: {
       title: activeCompanyObj ? activeCompanyObj.company_name : `Welcome back, ${user.name.split(' ')[0]}`,
@@ -231,8 +232,8 @@ function App() {
       sub: 'Admin decides exact system access permissions & initial passwords for every employee'
     },
     attendance: {
-      title: 'Live Camera QR, Selfie & Attendance Engine',
-      sub: 'Branch QR scanner, live selfie proof & attendance logs'
+      title: 'Live Camera QR (50m Geo-Fence) & Attendance Engine',
+      sub: 'Strict 50m anti-proxy QR scanner, live selfie proof & attendance logs'
     },
     leaves: {
       title: 'Leave Management',
@@ -240,7 +241,7 @@ function App() {
     },
     payroll: {
       title: 'Payroll, Advances & Company Offs',
-      sub: 'Manual staff advances, Statutory ON/OFF mode, Auto-Sunday offs & GPS settings'
+      sub: 'Manual staff advances, Statutory ON/OFF mode, Auto-Sunday offs & payroll rules'
     },
     reports: {
       title: 'GST Company Pay Slips & Compliance Reports',
@@ -383,7 +384,15 @@ function App() {
 
         {activeTab === 'dashboard' && (
           <>
-            {/* Futuristic HUD KPI Row */}
+            {isAdmin && activeCompanyObj && (
+              <OfficeLocationLock
+                key={`geo-${companyQuerySuffix}`}
+                token={token}
+                companyId={effectiveCompanyId}
+                userRole={user.role}
+              />
+            )}
+
             <section className="metrics-grid">
               <div className="card hud-glow-cyan">
                 <div className="metric-header">
@@ -428,7 +437,6 @@ function App() {
               </div>
             </section>
 
-            {/* Live Workforce Telemetry Bar & Quick Monthly Report Shortcut */}
             <section className="card" style={{ marginBottom: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
               <div style={{ flex: 1, minWidth: '260px' }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
@@ -456,7 +464,6 @@ function App() {
               </button>
             </section>
 
-            {/* Company Notice Board */}
             <section className="card" style={{ marginBottom: '1.25rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '0.85rem' }}>
                 <Megaphone size={19} color="#38bdf8" />
@@ -488,7 +495,6 @@ function App() {
               </div>
             </section>
 
-            {/* Live Attendance Feed */}
             <section className="card table-card">
               <h3 style={{ color: '#f8fafc', marginBottom: '0.85rem' }}>Today&apos;s Live Attendance &amp; Overtime Feed</h3>
               <table>
