@@ -47,26 +47,19 @@ import './App.css';
 // --- Production Cloud Backend Base URL ---
 const API_BASE = (import.meta.env.VITE_API_URL || 'https://attendify-smart-attendance.onrender.com').replace(/\/$/, '');
 
-// --- Global Fetch Interceptor (Injects Persistent Device Fingerprint & Cloud URL) ---
+// --- Global Fetch Interceptor (Redirects legacy localhost URLs to Cloud API) ---
 if (typeof window !== 'undefined' && !window.__attendifyFetchPatched) {
   window.__attendifyFetchPatched = true;
-  if (!localStorage.getItem('attendify_device_id')) {
-    localStorage.setItem('attendify_device_id', `DEV-${Math.random().toString(36).slice(2, 10).toUpperCase()}`);
-  }
   const originalFetch = window.fetch.bind(window);
   window.fetch = (input, init = {}) => {
     if (typeof input === 'string') {
       input = input
         .replace(/^http:\/\/127\.0\.0\.1:8000/, API_BASE)
         .replace(/^http:\/\/localhost:8000/, API_BASE);
-      if (input.endsWith('/api/login') && init && typeof init.body === 'string') {
-        try {
-          const parsed = JSON.parse(init.body);
-          if (!parsed.device_id) {
-            parsed.device_id = localStorage.getItem('attendify_device_id') || '';
-            init = { ...init, body: JSON.stringify(parsed) };
-          }
-        } catch {
+    }
+    return originalFetch(input, init);
+  };
+}
           // Ignore non-JSON body
         }
       }
