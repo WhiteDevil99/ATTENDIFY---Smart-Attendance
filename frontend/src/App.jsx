@@ -1,3 +1,9 @@
+// ============================================================================
+// ATTENDIFY ENTERPRISE HRMS — MAIN 3D HUD COMMAND SHELL (App.jsx)
+// Features: Top Horizontal Module Ribbon, 3D Tilt Cards, 3D Tactile Buttons,
+//           Live SVG Area Trend Chart, 3D Donut Gauge & Department Telemetry
+// ============================================================================
+
 import { useEffect, useState } from 'react';
 import {
   LayoutDashboard,
@@ -18,8 +24,12 @@ import {
   Building2,
   TrendingUp,
   Activity,
-  ArrowUpRight
+  ArrowUpRight,
+  Layers,
+  Cpu
 } from 'lucide-react';
+
+// --- Sub-Module Component Imports ---
 import Login from './components/Login';
 import Employees from './components/Employees';
 import Attendance from './components/Attendance';
@@ -32,8 +42,10 @@ import MonthlyAnalytics from './components/MonthlyAnalytics';
 import OfficeLocationLock from './components/OfficeLocationLock';
 import './App.css';
 
+// --- Production Backend Base URL Configuration ---
 const API_BASE = (import.meta.env.VITE_API_URL || 'https://attendify-smart-attendance.onrender.com').replace(/\/$/, '');
 
+// --- Global Fetch Interceptor (Redirects any legacy localhost URLs to Cloud API) ---
 if (typeof window !== 'undefined' && !window.__attendifyFetchPatched) {
   window.__attendifyFetchPatched = true;
   const originalFetch = window.fetch.bind(window);
@@ -47,16 +59,62 @@ if (typeof window !== 'undefined' && !window.__attendifyFetchPatched) {
   };
 }
 
+// ============================================================================
+// REUSABLE 3D PERSPECTIVE TILT MODULE WRAPPER
+// Adds subtle real-time mouse-tracking 3D rotation & specular sheen to cards
+// ============================================================================
+function Card3D({ children, className = '', style = {} }) {
+  const [tilt, setTilt] = useState({ rx: 0, ry: 0 });
+
+  const handleMouseMove = (e) => {
+    const rect = e.currentTarget.getBoundingClientRect();
+    const x = (e.clientX - rect.left) / rect.width - 0.5;
+    const y = (e.clientY - rect.top) / rect.height - 0.5;
+    setTilt({
+      rx: Number((-y * 6).toFixed(2)),
+      ry: Number((x * 6).toFixed(2))
+    });
+  };
+
+  const handleMouseLeave = () => {
+    setTilt({ rx: 0, ry: 0 });
+  };
+
+  return (
+    <div
+      className={`card-3d ${className}`}
+      onMouseMove={handleMouseMove}
+      onMouseLeave={handleMouseLeave}
+      style={{
+        ...style,
+        transform: `perspective(1000px) rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg)`
+      }}
+    >
+      {children}
+    </div>
+  );
+}
+
+// ============================================================================
+// MAIN APPLICATION COMPONENT
+// ============================================================================
 function App() {
+  // --- Auth & Session State ---
   const [user, setUser] = useState(() => {
     const saved = localStorage.getItem('attendify_user');
     return saved ? JSON.parse(saved) : null;
   });
   const [token, setToken] = useState(() => localStorage.getItem('attendify_token'));
+
+  // --- Navigation & Live Telemetry State ---
   const [activeTab, setActiveTab] = useState('dashboard');
   const [dashboardData, setDashboardData] = useState(null);
-  const [liveTime, setLiveTime] = useState(() => new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
+  const [analyticsData, setAnalyticsData] = useState(null);
+  const [liveTime, setLiveTime] = useState(() =>
+    new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' })
+  );
 
+  // --- Multi-Company Selector State (For SuperAdmin) ---
   const [companiesList, setCompaniesList] = useState([]);
   const [selectedCompanyId, setSelectedCompanyId] = useState(() => {
     const saved = localStorage.getItem('attendify_user');
@@ -64,9 +122,11 @@ function App() {
     return parsed?.company_id || 1;
   });
 
+  // --- Notice Board Form State ---
   const [noticeTitle, setNoticeTitle] = useState('');
   const [noticeMsg, setNoticeMsg] = useState('');
 
+  // --- Live IST Digital Clock Ticker ---
   useEffect(() => {
     const timer = setInterval(() => {
       setLiveTime(new Date().toLocaleTimeString('en-IN', { hour: '2-digit', minute: '2-digit', second: '2-digit' }));
@@ -74,15 +134,18 @@ function App() {
     return () => clearInterval(timer);
   }, []);
 
+  // --- Logout Handler ---
   const handleLogout = () => {
     localStorage.removeItem('attendify_token');
     localStorage.removeItem('attendify_user');
     setUser(null);
     setToken(null);
     setDashboardData(null);
+    setAnalyticsData(null);
     setActiveTab('dashboard');
   };
 
+  // --- Self Password Update Handler ---
   const handleChangeMyPassword = async () => {
     const oldPassword = window.prompt('Enter your CURRENT Password:');
     if (!oldPassword) return;
@@ -101,6 +164,7 @@ function App() {
     alert(res.ok ? data.message : (data.detail || 'Could not change password'));
   };
 
+  // --- Fetch All Onboarded Companies (SuperAdmin Only) ---
   const loadCompaniesForSuperAdmin = () => {
     if (!token || !user || user.role !== 'SuperAdmin') return;
     fetch(`${API_BASE}/api/superadmin/companies`, {
@@ -120,8 +184,11 @@ function App() {
 
   const effectiveCompanyId = user?.role === 'SuperAdmin' ? (selectedCompanyId || 1) : (user?.company_id || 1);
 
+  // --- Fetch Live Dashboard KPIs & Monthly Telemetry Charts ---
   const fetchDashboardSummary = () => {
     if (!token) return;
+
+    // 1. Fetch Today's Live Metrics
     fetch(`${API_BASE}/api/dashboard/summary?company_id=${effectiveCompanyId}`, {
       headers: { Authorization: `Bearer ${token}` }
     })
@@ -149,6 +216,17 @@ function App() {
         }
       })
       .catch((err) => console.error(err));
+
+    // 2. Fetch Monthly Telemetry Charts for First-Page Graphs
+    const currentMonth = new Date().toISOString().slice(0, 7);
+    fetch(`${API_BASE}/api/analytics/monthly-report?month=${currentMonth}&company_id=${effectiveCompanyId}`, {
+      headers: { Authorization: `Bearer ${token}` }
+    })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data) setAnalyticsData(data);
+      })
+      .catch(() => {});
   };
 
   useEffect(() => {
@@ -159,6 +237,7 @@ function App() {
     fetchDashboardSummary();
   }, [token, effectiveCompanyId]);
 
+  // --- Notice Board Publish & Delete ---
   const handlePostNotice = async (e) => {
     e.preventDefault();
     const res = await fetch(`${API_BASE}/api/notices?company_id=${effectiveCompanyId}`, {
@@ -181,6 +260,7 @@ function App() {
     fetchDashboardSummary();
   };
 
+  // --- Unauthenticated View: Render 3D Login / SuperAdmin Bootstrap Portal ---
   if (!user || !token) {
     return (
       <Login
@@ -196,6 +276,7 @@ function App() {
     );
   }
 
+  // --- Role-Based Module Permissions ---
   const perms = user.permissions || {};
   const isSuperAdmin = user.role === 'SuperAdmin';
   const isAdmin = isSuperAdmin || user.role === 'Admin';
@@ -205,12 +286,31 @@ function App() {
   const canManageAlerts = isAdmin || Boolean(perms.manage_alerts);
   const canViewAllReports = isAdmin || Boolean(perms.view_all_reports);
 
+  // --- Live Telemetry Calculations for 3D Charts ---
   const activeCompanyObj = dashboardData?.company;
   const totalEmp = dashboardData?.metrics?.total_employees || 0;
   const presentToday = dashboardData?.metrics?.present_today || 0;
   const absentToday = dashboardData?.metrics?.absent_today || 0;
   const onLeaveToday = dashboardData?.metrics?.on_leave || 0;
   const livePresencePct = totalEmp > 0 ? Math.round((presentToday / totalEmp) * 100) : 0;
+
+  const dailySeries = analyticsData?.daily_chart || [];
+  const deptSeries = analyticsData?.department_chart || [];
+  const monthlySummary = analyticsData?.summary || {};
+  const maxTrendVal = Math.max(...dailySeries.map((d) => d.present), 1);
+
+  // Build SVG Polyline Points for First-Page Area Trend Graph
+  const svgPoints = dailySeries.map((d, idx) => {
+    const x = dailySeries.length > 1 ? (idx / (dailySeries.length - 1)) * 560 + 20 : 300;
+    const y = 135 - Math.round((d.present / maxTrendVal) * 105);
+    return `${x},${y}`;
+  });
+  const areaPolygonPoints = svgPoints.length > 0 ? `20,145 ${svgPoints.join(' ')} 580,145` : '';
+
+  // 3D Donut Ring Circumference Math (r = 52 -> C ≈ 326.7)
+  const radius = 52;
+  const circumference = 2 * Math.PI * radius;
+  const presentArc = (livePresencePct / 100) * circumference;
 
   const pageTitles = {
     superadmin: {
@@ -221,7 +321,7 @@ function App() {
       title: activeCompanyObj ? activeCompanyObj.company_name : `Welcome back, ${user.name.split(' ')[0]}`,
       sub: activeCompanyObj
         ? `GSTIN: ${activeCompanyObj.gst_number} • ${activeCompanyObj.city}, ${activeCompanyObj.state}`
-        : 'Workforce Telemetry Command Center'
+        : 'Enterprise 3D Workforce Telemetry Command Center'
     },
     monthly: {
       title: canViewAllReports ? 'Company Monthly Report & Telemetry Charts' : 'My Complete Monthly Attendance Report',
@@ -256,102 +356,36 @@ function App() {
   const companyQuerySuffix = `company_id=${effectiveCompanyId}`;
 
   return (
-    <div className="layout">
-      <aside className="sidebar">
-        <div className="brand">
-          <ShieldCheck size={30} color="#38bdf8" />
-          <div>
-            <h2>ATTENDIFY</h2>
-            <span>{isSuperAdmin ? 'SaaS Super Admin' : 'Enterprise HRMS'}</span>
-          </div>
-        </div>
-
-        <ul className="nav-list">
-          {isSuperAdmin && (
-            <li className={`nav-item ${activeTab === 'superadmin' ? 'active' : ''}`} onClick={() => setActiveTab('superadmin')}>
-              <Building2 size={18} color="#facc15" /> Super Admin Hub
-            </li>
-          )}
-
-          <li className={`nav-item ${activeTab === 'dashboard' ? 'active' : ''}`} onClick={() => setActiveTab('dashboard')}>
-            <LayoutDashboard size={18} /> Command Dashboard
-          </li>
-
-          <li className={`nav-item ${activeTab === 'monthly' ? 'active' : ''}`} onClick={() => setActiveTab('monthly')}>
-            <TrendingUp size={18} color="#38bdf8" /> {canViewAllReports ? 'Monthly Report & Charts' : 'My Monthly Report'}
-          </li>
-
-          {canViewEmployees && (
-            <li className={`nav-item ${activeTab === 'employees' ? 'active' : ''}`} onClick={() => setActiveTab('employees')}>
-              <Users size={18} /> Employees &amp; Access
-            </li>
-          )}
-
-          <li className={`nav-item ${activeTab === 'attendance' ? 'active' : ''}`} onClick={() => setActiveTab('attendance')}>
-            <QrCode size={18} /> Camera QR &amp; Time
-          </li>
-
-          <li className={`nav-item ${activeTab === 'leaves' ? 'active' : ''}`} onClick={() => setActiveTab('leaves')}>
-            <CalendarOff size={18} /> Leaves
-          </li>
-
-          {canManagePayroll && (
-            <li className={`nav-item ${activeTab === 'payroll' ? 'active' : ''}`} onClick={() => setActiveTab('payroll')}>
-              <IndianRupee size={18} /> Payroll &amp; Advances
-            </li>
-          )}
-
-          <li className={`nav-item ${activeTab === 'reports' ? 'active' : ''}`} onClick={() => setActiveTab('reports')}>
-            <BarChart3 size={18} /> {canViewAllReports ? 'Pay Slips & Register' : 'My Pay Slip'}
-          </li>
-
-          {canManageAlerts && (
-            <li className={`nav-item ${activeTab === 'alerts' ? 'active' : ''}`} onClick={() => setActiveTab('alerts')}>
-              <BellRing size={18} /> Alerts &amp; Summary
-            </li>
-          )}
-        </ul>
-
-        <div className="user-footer">
-          <div style={{ fontSize: '0.9rem', fontWeight: 600 }}>{user.name}</div>
-          <div style={{ fontSize: '0.75rem', color: '#94a3b8' }}>
-            {activeCompanyObj ? activeCompanyObj.company_name : user.department}
-          </div>
-          <span className="role-pill">{user.role}</span>
-
-          <button
-            className="logout-btn"
-            style={{ background: '#1e293b', border: '1px solid #334155', marginBottom: '6px' }}
-            onClick={handleChangeMyPassword}
-          >
-            <KeyRound size={14} /> Change Password
-          </button>
-
-          <button className="logout-btn" onClick={handleLogout}>
-            <LogOut size={15} /> Sign Out
-          </button>
-        </div>
-      </aside>
-
-      <main className="main-content">
-        <header className="topbar">
-          <div>
-            <h1>{pageTitles[activeTab]?.title}</h1>
-            <p style={{ color: '#94a3b8', fontSize: '0.88rem', marginTop: '2px' }}>{pageTitles[activeTab]?.sub}</p>
+    <div className="enterprise-shell">
+      {/* ====================================================================
+          TOP 3D FLOATING ENTERPRISE NAVIGATION BAR (Replaces Side Sidebar)
+         ==================================================================== */}
+      <header className="top-nav-shell">
+        <div className="top-nav-primary">
+          {/* Brand Identity */}
+          <div className="brand-3d">
+            <div className="brand-icon-cube">
+              <ShieldCheck size={24} color="#38bdf8" />
+            </div>
+            <div>
+              <h2>ATTENDIFY <span className="version-chip">3D OS</span></h2>
+              <span>{isSuperAdmin ? 'Global SaaS Command' : 'Enterprise Workforce Telemetry'}</span>
+            </div>
           </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: '0.75rem', flexWrap: 'wrap' }}>
+          {/* Right Live Telemetry & User Controls */}
+          <div className="top-nav-controls">
             {isSuperAdmin && companiesList.length > 0 && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: '6px', background: '#1e293b', padding: '0.4rem 0.75rem', borderRadius: '10px', border: '1px solid #facc15' }}>
-                <Building2 size={16} color="#facc15" />
+              <div className="company-switcher-3d">
+                <Building2 size={15} color="#facc15" />
                 <select
                   className="filter-select"
-                  style={{ padding: '0.3rem 0.5rem', fontSize: '0.82rem', fontWeight: 700 }}
+                  style={{ padding: '0.28rem 0.5rem', fontSize: '0.8rem', fontWeight: 700, border: 'none', background: 'transparent' }}
                   value={effectiveCompanyId}
                   onChange={(e) => setSelectedCompanyId(Number(e.target.value))}
                 >
                   {companiesList.map((c) => (
-                    <option key={c.id} value={c.id}>
+                    <option key={c.id} value={c.id} style={{ background: '#0f172a' }}>
                       {c.company_name} ({c.company_code})
                     </option>
                   ))}
@@ -359,17 +393,128 @@ function App() {
               </div>
             )}
 
-            <div className="status-pill" style={{ background: '#0f172a', border: '1px solid #334155', color: '#38bdf8', fontFamily: 'monospace', fontWeight: 700 }}>
-              IST {liveTime}
+            <div className="hud-clock-pill">
+              <Cpu size={14} color="#38bdf8" /> IST {liveTime}
             </div>
 
             <div className="status-pill">
               <span className={`dot ${dashboardData?.is_company_off ? 'offline' : 'online'}`}></span>
-              {dashboardData ? dashboardData.company_status : 'Session Active'}
+              {dashboardData ? dashboardData.company_status : 'System Online'}
+            </div>
+
+            <div className="user-chip-3d">
+              <div>
+                <div style={{ fontSize: '0.82rem', fontWeight: 700, color: '#f8fafc' }}>{user.name}</div>
+                <div style={{ fontSize: '0.68rem', color: '#38bdf8', fontWeight: 700 }}>{user.role}</div>
+              </div>
+              <button className="btn-3d-mini" title="Change Password" onClick={handleChangeMyPassword}>
+                <KeyRound size={14} />
+              </button>
+              <button className="btn-3d-danger-mini" title="Sign Out" onClick={handleLogout}>
+                <LogOut size={14} />
+              </button>
             </div>
           </div>
-        </header>
+        </div>
 
+        {/* ====================================================================
+            HORIZONTAL 3D TACTILE MODULE RIBBON (All Modules Shown on Top)
+           ==================================================================== */}
+        <nav className="top-module-ribbon">
+          {isSuperAdmin && (
+            <button
+              className={`module-tab-3d ${activeTab === 'superadmin' ? 'active gold' : ''}`}
+              onClick={() => setActiveTab('superadmin')}
+            >
+              <Building2 size={16} /> Super Admin Hub
+            </button>
+          )}
+
+          <button
+            className={`module-tab-3d ${activeTab === 'dashboard' ? 'active' : ''}`}
+            onClick={() => setActiveTab('dashboard')}
+          >
+            <LayoutDashboard size={16} /> Command Dashboard
+          </button>
+
+          <button
+            className={`module-tab-3d ${activeTab === 'monthly' ? 'active' : ''}`}
+            onClick={() => setActiveTab('monthly')}
+          >
+            <TrendingUp size={16} /> {canViewAllReports ? 'Monthly Charts & Report' : 'My Monthly Report'}
+          </button>
+
+          {canViewEmployees && (
+            <button
+              className={`module-tab-3d ${activeTab === 'employees' ? 'active' : ''}`}
+              onClick={() => setActiveTab('employees')}
+            >
+              <Users size={16} /> Employees &amp; Access
+            </button>
+          )}
+
+          <button
+            className={`module-tab-3d ${activeTab === 'attendance' ? 'active' : ''}`}
+            onClick={() => setActiveTab('attendance')}
+          >
+            <QrCode size={16} /> Camera QR &amp; Time
+          </button>
+
+          <button
+            className={`module-tab-3d ${activeTab === 'leaves' ? 'active' : ''}`}
+            onClick={() => setActiveTab('leaves')}
+          >
+            <CalendarOff size={16} /> Leaves
+          </button>
+
+          {canManagePayroll && (
+            <button
+              className={`module-tab-3d ${activeTab === 'payroll' ? 'active' : ''}`}
+              onClick={() => setActiveTab('payroll')}
+            >
+              <IndianRupee size={16} /> Payroll &amp; Advances
+            </button>
+          )}
+
+          <button
+            className={`module-tab-3d ${activeTab === 'reports' ? 'active' : ''}`}
+            onClick={() => setActiveTab('reports')}
+          >
+            <BarChart3 size={16} /> {canViewAllReports ? 'Pay Slips & Register' : 'My Pay Slip'}
+          </button>
+
+          {canManageAlerts && (
+            <button
+              className={`module-tab-3d ${activeTab === 'alerts' ? 'active' : ''}`}
+              onClick={() => setActiveTab('alerts')}
+            >
+              <BellRing size={16} /> Alerts &amp; Summary
+            </button>
+          )}
+        </nav>
+      </header>
+
+      {/* ====================================================================
+          MAIN FULL-WIDTH 3D WORKSPACE
+         ==================================================================== */}
+      <main className="main-workspace">
+        {/* Dynamic Module Banner */}
+        <div className="workspace-banner-3d">
+          <div>
+            <h1>{pageTitles[activeTab]?.title}</h1>
+            <p>{pageTitles[activeTab]?.sub}</p>
+          </div>
+          <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap' }}>
+            <button className="btn-3d-primary" onClick={() => setActiveTab('attendance')}>
+              <QrCode size={15} /> Quick QR Scan
+            </button>
+            <button className="btn-3d-secondary" onClick={() => setActiveTab('monthly')}>
+              <BarChart3 size={15} /> Full Analytics
+            </button>
+          </div>
+        </div>
+
+        {/* MODULE 1: SUPER ADMIN HUB */}
         {activeTab === 'superadmin' && isSuperAdmin && (
           <SuperAdminHub
             token={token}
@@ -382,8 +527,10 @@ function App() {
           />
         )}
 
+        {/* MODULE 2: FIRST PAGE — ENTERPRISE 3D COMMAND DASHBOARD & CHARTS */}
         {activeTab === 'dashboard' && (
           <>
+            {/* One-Time Office GPS Lock / SuperAdmin Emergency Remap Banner */}
             {isAdmin && activeCompanyObj && (
               <OfficeLocationLock
                 key={`geo-${companyQuerySuffix}`}
@@ -393,78 +540,191 @@ function App() {
               />
             )}
 
-            <section className="metrics-grid">
-              <div className="card hud-glow-cyan">
+            {/* Row 1: 4 Interactive 3D Perspective KPI Cubes */}
+            <section className="metrics-grid-3d">
+              <Card3D className="hud-glow-cyan">
                 <div className="metric-header">
-                  <span>Total Workforce</span>
-                  <Users size={20} color="#38bdf8" />
+                  <span>TOTAL WORKFORCE</span>
+                  <div className="icon-badge-3d cyan"><Users size={18} color="#38bdf8" /></div>
                 </div>
                 <div className="metric-value" style={{ color: '#38bdf8' }}>{dashboardData ? totalEmp : '--'}</div>
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '4px' }}>Active registered staff</div>
-              </div>
+                <div className="metric-foot">Active registered company staff</div>
+              </Card3D>
 
-              <div className="card hud-glow-green">
+              <Card3D className="hud-glow-green">
                 <div className="metric-header">
-                  <span>Present Today</span>
-                  <UserCheck size={20} color="#4ade80" />
+                  <span>PRESENT TODAY</span>
+                  <div className="icon-badge-3d green"><UserCheck size={18} color="#4ade80" /></div>
                 </div>
                 <div className="metric-value" style={{ color: '#4ade80' }}>{dashboardData ? presentToday : '--'}</div>
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '4px' }}>{livePresencePct}% live attendance</div>
-              </div>
+                <div className="metric-foot">{livePresencePct}% live attendance efficiency</div>
+              </Card3D>
 
-              <div className="card hud-glow-red">
+              <Card3D className="hud-glow-red">
                 <div className="metric-header">
-                  <span>Absent Today</span>
-                  <UserX size={20} color="#f87171" />
+                  <span>ABSENT TODAY</span>
+                  <div className="icon-badge-3d red"><UserX size={18} color="#f87171" /></div>
                 </div>
                 <div className="metric-value" style={{ color: '#f87171' }}>{dashboardData ? absentToday : '--'}</div>
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '4px' }}>Unchecked-in on working day</div>
-              </div>
+                <div className="metric-foot">Unchecked-in on active shift</div>
+              </Card3D>
 
-              <div className="card hud-glow-amber">
+              <Card3D className="hud-glow-amber">
                 <div className="metric-header">
-                  <span>{user.role === 'Employee' ? 'My Leave Balance' : 'On Leave Today'}</span>
-                  <Clock size={20} color="#facc15" />
+                  <span>{user.role === 'Employee' ? 'MY LEAVE QUOTA' : 'ON LEAVE / OT SURGE'}</span>
+                  <div className="icon-badge-3d amber"><Clock size={18} color="#facc15" /></div>
                 </div>
                 {user.role === 'Employee' && dashboardData ? (
-                  <div style={{ fontSize: '1.05rem', fontWeight: 700, marginTop: '8px', color: '#facc15' }}>
+                  <div style={{ fontSize: '1.1rem', fontWeight: 800, marginTop: '10px', color: '#facc15' }}>
                     CL: {dashboardData.leave_balances.cl} | SL: {dashboardData.leave_balances.sl} | EL: {dashboardData.leave_balances.el}
                   </div>
                 ) : (
                   <div className="metric-value" style={{ color: '#facc15' }}>{dashboardData ? onLeaveToday : '--'}</div>
                 )}
-                <div style={{ fontSize: '0.75rem', color: '#94a3b8', marginTop: '4px' }}>Approved leave quota</div>
-              </div>
+                <div className="metric-foot">Monthly OT Logged: {monthlySummary.total_overtime_hours || 0}h</div>
+              </Card3D>
             </section>
 
-            <section className="card" style={{ marginBottom: '1.25rem', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
-              <div style={{ flex: 1, minWidth: '260px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-                  <Activity size={18} color="#38bdf8" />
-                  <strong style={{ color: '#f8fafc' }}>Live Workforce Distribution ({livePresencePct}% Active)</strong>
+            {/* Row 2: Enterprise 3-Chart Visual Telemetry Grid on First Page */}
+            <section className="charts-command-grid">
+              {/* CHART 1: SVG Area Wave Attendance Velocity Graph */}
+              <Card3D className="chart-panel-3d">
+                <div className="panel-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Activity size={18} color="#38bdf8" />
+                    <h3>Monthly Attendance Velocity Wave ({analyticsData?.month || 'Current'})</h3>
+                  </div>
+                  <span className="method-tag">LIVE TELEMETRY</span>
                 </div>
-                <div style={{ width: '100%', height: '12px', background: '#090f1d', borderRadius: '99px', overflow: 'hidden', display: 'flex', border: '1px solid #1e293b' }}>
-                  <div style={{ width: `${totalEmp > 0 ? (presentToday / totalEmp) * 100 : 0}%`, background: 'linear-gradient(90deg, #38bdf8, #4ade80)', transition: 'width 0.5s' }} title="Present" />
-                  <div style={{ width: `${totalEmp > 0 ? (onLeaveToday / totalEmp) * 100 : 0}%`, background: '#facc15', transition: 'width 0.5s' }} title="On Leave" />
-                  <div style={{ width: `${totalEmp > 0 ? (absentToday / totalEmp) * 100 : 0}%`, background: '#f87171', transition: 'width 0.5s' }} title="Absent" />
-                </div>
-                <div style={{ display: 'flex', gap: '1rem', fontSize: '0.76rem', color: '#94a3b8', marginTop: '6px' }}>
-                  <span><strong style={{ color: '#4ade80' }}>●</strong> Present: {presentToday}</span>
-                  <span><strong style={{ color: '#facc15' }}>●</strong> On Leave: {onLeaveToday}</span>
-                  <span><strong style={{ color: '#f87171' }}>●</strong> Absent: {absentToday}</span>
-                </div>
-              </div>
 
-              <button
-                className="btn-primary"
-                onClick={() => setActiveTab('monthly')}
-                style={{ display: 'inline-flex', alignItems: 'center', gap: '6px', padding: '0.65rem 1rem' }}
-              >
-                {canViewAllReports ? 'Open Company Monthly Charts' : 'View My Monthly Report'} <ArrowUpRight size={16} />
-              </button>
+                {dailySeries.length > 0 ? (
+                  <div style={{ width: '100%', overflowX: 'auto' }}>
+                    <svg viewBox="0 0 600 165" style={{ width: '100%', height: '175px', display: 'block' }}>
+                      <defs>
+                        <linearGradient id="hudWaveGrad" x1="0" y1="0" x2="0" y2="1">
+                          <stop offset="0%" stopColor="#38bdf8" stopOpacity="0.45" />
+                          <stop offset="100%" stopColor="#38bdf8" stopOpacity="0.02" />
+                        </linearGradient>
+                      </defs>
+                      {/* Horizontal Telemetry Grid Lines */}
+                      <line x1="20" y1="30" x2="580" y2="30" stroke="#1e293b" strokeDasharray="4" />
+                      <line x1="20" y1="85" x2="580" y2="85" stroke="#1e293b" strokeDasharray="4" />
+                      <line x1="20" y1="145" x2="580" y2="145" stroke="#334155" />
+
+                      {/* Shaded Area Under Curve */}
+                      <polygon points={areaPolygonPoints} fill="url(#hudWaveGrad)" />
+
+                      {/* Glowing Trend Line */}
+                      <polyline
+                        fill="none"
+                        stroke="#38bdf8"
+                        strokeWidth="3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        points={svgPoints.join(' ')}
+                      />
+
+                      {/* Data Nodes */}
+                      {dailySeries.map((d, idx) => {
+                        const x = dailySeries.length > 1 ? (idx / (dailySeries.length - 1)) * 560 + 20 : 300;
+                        const y = 135 - Math.round((d.present / maxTrendVal) * 105);
+                        return (
+                          <g key={d.date}>
+                            <circle cx={x} cy={y} r={d.present > 0 ? 4 : 2} fill={d.late > 0 ? '#facc15' : '#4ade80'} />
+                            {idx % 3 === 0 && (
+                              <text x={x} y="160" fontSize="9" fill="#64748b" textAnchor="middle">
+                                {d.day}
+                              </text>
+                            )}
+                          </g>
+                        );
+                      })}
+                    </svg>
+                  </div>
+                ) : (
+                  <div style={{ padding: '2.5rem', textAlign: 'center', color: '#64748b' }}>
+                    Loading attendance trend waveform...
+                  </div>
+                )}
+              </Card3D>
+
+              {/* CHART 2: 3D Circular Workforce Donut Gauge */}
+              <Card3D className="chart-panel-3d">
+                <div className="panel-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <Layers size={18} color="#4ade80" />
+                    <h3>Live Presence Ratio</h3>
+                  </div>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', padding: '0.5rem 0' }}>
+                  <div style={{ position: 'relative', width: '132px', height: '132px' }}>
+                    <svg width="132" height="132" viewBox="0 0 132 132">
+                      <circle cx="66" cy="66" r={radius} fill="none" stroke="#1e293b" strokeWidth="12" />
+                      <circle
+                        cx="66"
+                        cy="66"
+                        r={radius}
+                        fill="none"
+                        stroke="#4ade80"
+                        strokeWidth="12"
+                        strokeDasharray={`${presentArc} ${circumference}`}
+                        strokeLinecap="round"
+                        transform="rotate(-90 66 66)"
+                      />
+                    </svg>
+                    <div style={{ position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center' }}>
+                      <strong style={{ fontSize: '1.45rem', color: '#f8fafc' }}>{livePresencePct}%</strong>
+                      <span style={{ fontSize: '0.68rem', color: '#94a3b8' }}>ACTIVE</span>
+                    </div>
+                  </div>
+
+                  <div style={{ display: 'flex', gap: '12px', fontSize: '0.75rem', color: '#cbd5e1', marginTop: '0.75rem' }}>
+                    <span><strong style={{ color: '#4ade80' }}>●</strong> Present ({presentToday})</span>
+                    <span><strong style={{ color: '#facc15' }}>●</strong> Leave ({onLeaveToday})</span>
+                    <span><strong style={{ color: '#f87171' }}>●</strong> Absent ({absentToday})</span>
+                  </div>
+                </div>
+              </Card3D>
+
+              {/* CHART 3: Department Performance & OT 3D Progress Bars */}
+              <Card3D className="chart-panel-3d">
+                <div className="panel-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                    <BarChart3 size={18} color="#facc15" />
+                    <h3>Department Efficiency</h3>
+                  </div>
+                  <button className="btn-3d-mini" onClick={() => setActiveTab('monthly')} title="Open Detailed Charts">
+                    <ArrowUpRight size={14} />
+                  </button>
+                </div>
+
+                <div style={{ display: 'flex', flexDirection: 'column', gap: '0.8rem', marginTop: '0.35rem' }}>
+                  {deptSeries.length > 0 ? deptSeries.slice(0, 4).map((dept) => {
+                    const maxPossible = Math.max(dept.headcount * (monthlySummary.working_days || 1), 1);
+                    const pct = Math.min(Math.round((dept.present_days / maxPossible) * 100), 100);
+                    return (
+                      <div key={dept.department}>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: '0.78rem', marginBottom: '4px' }}>
+                          <span style={{ color: '#f1f5f9', fontWeight: 600 }}>{dept.department}</span>
+                          <span style={{ color: '#38bdf8', fontWeight: 700 }}>{pct}% • {dept.ot_hours}h OT</span>
+                        </div>
+                        <div className="bar-track-3d">
+                          <div className="bar-fill-3d" style={{ width: `${pct}%` }} />
+                        </div>
+                      </div>
+                    );
+                  }) : (
+                    <div style={{ color: '#64748b', fontSize: '0.82rem' }}>
+                      Department telemetry will appear once staff check in.
+                    </div>
+                  )}
+                </div>
+              </Card3D>
             </section>
 
-            <section className="card" style={{ marginBottom: '1.25rem' }}>
+            {/* Row 3: Company Notice Board */}
+            <Card3D style={{ marginBottom: '1.35rem' }}>
               <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '0.85rem' }}>
                 <Megaphone size={19} color="#38bdf8" />
                 <h3 style={{ margin: 0, color: '#f8fafc' }}>Company Notice Board</h3>
@@ -474,13 +734,13 @@ function App() {
                 <form onSubmit={handlePostNotice} style={{ display: 'flex', gap: '0.6rem', flexWrap: 'wrap', marginBottom: '1rem' }}>
                   <input type="text" className="filter-select" placeholder="Notice Title" value={noticeTitle} onChange={(e) => setNoticeTitle(e.target.value)} required />
                   <input type="text" className="filter-select" style={{ flex: 1, minWidth: '220px' }} placeholder="Announcement message for all staff..." value={noticeMsg} onChange={(e) => setNoticeMsg(e.target.value)} required />
-                  <button type="submit" className="btn-primary">Post Notice</button>
+                  <button type="submit" className="btn-3d-primary">Post Notice</button>
                 </form>
               )}
 
               <div style={{ display: 'flex', flexDirection: 'column', gap: '0.6rem' }}>
                 {dashboardData?.notices?.length > 0 ? dashboardData.notices.map((n) => (
-                  <div key={n.id} style={{ background: '#0b1222', padding: '0.75rem 1rem', borderRadius: '10px', border: '1px solid #1e293b', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                  <div key={n.id} className="notice-item-3d">
                     <div>
                       <strong style={{ color: '#f8fafc' }}>{n.title}</strong> — <span style={{ color: '#cbd5e1' }}>{n.message}</span>
                       <div style={{ fontSize: '0.74rem', color: '#64748b', marginTop: '2px' }}>Posted by {n.posted_by} • {n.posted_at}</div>
@@ -493,9 +753,10 @@ function App() {
                   <div style={{ color: '#64748b', fontSize: '0.84rem' }}>No active announcements on the board.</div>
                 )}
               </div>
-            </section>
+            </Card3D>
 
-            <section className="card table-card">
+            {/* Row 4: Live Attendance & Overtime Stream */}
+            <Card3D className="table-card">
               <h3 style={{ color: '#f8fafc', marginBottom: '0.85rem' }}>Today&apos;s Live Attendance &amp; Overtime Feed</h3>
               <table>
                 <thead>
@@ -527,10 +788,11 @@ function App() {
                   )}
                 </tbody>
               </table>
-            </section>
+            </Card3D>
           </>
         )}
 
+        {/* MODULE 3: FULL MONTHLY ANALYTICS & EMPLOYEE PERSONAL REPORT */}
         {activeTab === 'monthly' && (
           <MonthlyAnalytics
             key={`mon-${companyQuerySuffix}`}
@@ -540,6 +802,7 @@ function App() {
           />
         )}
 
+        {/* MODULE 4: EMPLOYEES & CUSTOM PERMISSIONS */}
         {activeTab === 'employees' && canViewEmployees && (
           <Employees
             key={`emp-${companyQuerySuffix}`}
@@ -551,6 +814,7 @@ function App() {
           />
         )}
 
+        {/* MODULE 5: CAMERA QR (50M GEOFENCE) & ATTENDANCE */}
         {activeTab === 'attendance' && (
           <Attendance
             key={`att-${companyQuerySuffix}`}
@@ -561,6 +825,7 @@ function App() {
           />
         )}
 
+        {/* MODULE 6: LEAVES MANAGEMENT */}
         {activeTab === 'leaves' && (
           <Leaves
             key={`lv-${companyQuerySuffix}`}
@@ -571,6 +836,7 @@ function App() {
           />
         )}
 
+        {/* MODULE 7: PAYROLL, ADVANCES & COMPANY OFFS */}
         {activeTab === 'payroll' && canManagePayroll && (
           <PayrollAndOffs
             key={`pay-${companyQuerySuffix}`}
@@ -580,6 +846,7 @@ function App() {
           />
         )}
 
+        {/* MODULE 8: GST PAY SLIPS & COMPLIANCE REGISTER */}
         {activeTab === 'reports' && (
           <Reports
             key={`rep-${companyQuerySuffix}`}
@@ -589,6 +856,7 @@ function App() {
           />
         )}
 
+        {/* MODULE 9: WHATSAPP & EMAIL ALERTS CENTER */}
         {activeTab === 'alerts' && canManageAlerts && (
           <AlertsCenter
             key={`alr-${companyQuerySuffix}`}
